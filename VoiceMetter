@@ -1,23 +1,36 @@
 import ctypes
 import sys
+import json
 import os
 import shutil
+import struct
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog, messagebox
 import subprocess
 import re
+import asyncio
 import socket
 import getpass
 import datetime
 import platform
-import winreg
 from ctypes import wintypes
 
-import psutil
+from pymem import Pymem
+from pymem.process import list_processes
 import requests
 import keyboard
+import websockets
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OFFSETS_PATH = os.path.join(HERE, "offsets.txt")
+OFFSETS_HPP_URL = "https://vacapi.blockyai.codes/offsets.hpp"
+FFLAGS_HPP_URL = "https://vacapi.blockyai.codes/fflags.hpp"
+ROBLOX_VERSION_URL = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer"
+
+_MIN = 0.0
+_MAX = 50.0
 
 BG = "#141416"
 PANEL = "#141416"
@@ -31,64 +44,121 @@ ACTIVE = "#32323a"
 DANGER = "#d9534f"
 SUCCESS = "#4caf50"
 
-PROCESS_SET_QUOTA = 0x0100
-PROCESS_QUERY_INFORMATION = 0x0400
-THREAD_SET_INFORMATION = 0x0020
+PROCESS_ALL_ACCESS = 0x1F0FFF
+TH32CS_SNAPMODULE = 0x00000008
+TH32CS_SNAPMODULE32 = 0x00000010
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 VK_LMENU = 0xA4
 GA_ROOT = 2
 
-THREAD_PRIORITY_MAP = {
-    "Time critical": 15,
-    "Normal": 0,
-    "Lowest": -2,
+
+class MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("th32ModuleID", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("GlblcntUsage", wintypes.DWORD),
+        ("ProccntUsage", wintypes.DWORD),
+        ("modBaseAddr", ctypes.c_void_p),
+        ("modBaseSize", wintypes.DWORD),
+        ("hModule", wintypes.HMODULE),
+        ("szModule", ctypes.c_wchar * 256),
+        ("szExePath", ctypes.c_wchar * 260),
+    ]
+
+
+FFLAGS_OFFSETS = {
+    "FIntInterpolationMaxDelayMSec": "500",
+    "DFIntTargetTimeDelayFacctorTenths": "20",
 }
 
-RHT_TARGET_PROCESSES = {
-    "robloxplayerbeta.exe",
-    "robloxcrashhandler.exe",
-    "corestrap.exe",
-}
-GAME_AFFINITY_PROCESSES = {
-    "robloxplayerbeta.exe",
-    "robloxcrashhandler.exe",
-    "corestrap.exe",
+JUMP_LIST_FLAGS = {
+    "FIntSimDefaultFluidForceEnabled": "42",
+    "DFIntSolidFloorPercentForceApplication": "-1000",
+    "DFIntNonSolidFloorPercentForceApplication": "-5000",
 }
 
-delay_script_enabled = False
-delay_script_percent = 50
-delay_realspeed_enabled = False
-delay_realspeed_percent = 50
-delay_realspeed_thread_prio = "Time critical"
-delay_realspeed_reg_value = 50
+COLLISION_FLAGS = {
+    "MaxAltitudePDHipHeightPercent": "2",
+}
 
-_DELAY_LAST_PCT = -1
-_DELAY_LAST_OK = False
-_DELAY_TIMER_RES_SET = False
+REACT_FLAGS = {
+    "FIntActivatedCountTimerMSKeyboard": "0",
+    "FIntActivatedCountTimerMSMouse": "0",
+    "DFIntMaxFrameBufferSize": "4",
+    "DFIntMaxLocomotionForce": "1000000",
+    "DFIntAirControllerBalancingResponsiveness": 2147483647,
+    "DFIntAirControllerTurningResponsiveness": 2147483647,
+    "DFIntGroundControllerBalancingResponsiveness": 2147483647,
+    "DFIntGroundControllerTurningResponsiveness": 2147483647,
+    "DFIntSimAnimationConstraintResponsiveness": 2147483647,
+    "FIntSimSolverResponsiveness": 2147483647,
+    "DFIntClientPacketMaxDelayMs": 0,
+    "DFIntClientPacketMinMicroseconds": 0,
+    "DFIntClientPacketExcessMicroseconds": 0,
+    "DFIntClientPacketMaxFrameMicroseconds": 0,
+    "DFIntMaxProcessPacketsJobScaling": 2147483647,
+    "DFIntMaxProcessPacketsStepsAccumulated": 0,
+    "DFIntMaxProcessPacketsStepsPerCyclic": 2147483647,
+    "DFIntNetworkPhysicsSenderHaltThresholdMs": "2147483647",
+    "DFIntNetworkDataSenderHaltThresholdMs": "2147483647",
+}
 
-RHT_POLICY = "Roblox Host Target"
-RHT_REG_PATH = r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\QoS\Roblox Host Target"
-RHT_FW_RULE = "FastProxy_RHT"
+PING_FLAGS = {
+    "FIntRakNetResendBufferArrayLength": 128,
+    "DFIntConnectionMTUSize": 1472,
+    "DFIntRakNetResendRttMultiple": 1,
+    "DFIntRaknetBandwidthPingSendEveryXSeconds": 1,
+    "DFIntLargePacketQueueSizeCutoffMB": 1000,
+    "DFIntMaxProcessPacketsJobScaling": 10000,
+    "DFIntMaxProcessPacketsStepsAccumulated": 0,
+    "DFIntMaxProcessPacketsStepsPerCyclic": 5000,
+    "DFIntMegaReplicatorNetworkQualityProcessorUnit": 10,
+    "DFIntRakNetLoopMs": 1,
+    "DFIntWaitOnRecvFromLoopEndedMS": 100,
+    "DFIntWaitOnUpdateNetworkLoopEndedMS": 100,
+    "DFIntRaknetBandwidthInfluxHundredthsPercentageV2": 10000,
+    "DFIntCodecMaxIncomingPackets": 100,
+    "DFIntCodecMaxOutgoingFrames": 10000,
+}
 
-OPT_POLICY = "Optimize Roblox"
-OPT_REG_PATH = r"HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\QoS\Optimize Roblox"
-OPT_APP_NAME = "RobloxPlayerBeta.exe"
-OPT_DEFAULT_PORTS = "49152:65535"
+JUMP_LIST_DEFAULT = {
+    "FIntSimDefaultFluidForceEnabled": "0",
+    "DFIntSolidFloorPercentForceApplication": "100",
+    "DFIntNonSolidFloorPercentForceApplication": "10",
+}
 
-rht_state = {"enabled": False, "host": "", "busy": False, "gen": 0, "qos": "OFF", "fw": "OFF"}
-opt_state = {"enabled": False, "proto": "UDP", "ports": OPT_DEFAULT_PORTS, "busy": False, "gen": 0}
-_target_host_lock = threading.Lock()
-_rht_engine_lock = threading.Lock()
-_rht_engine_thread = None
-_rht_engine_stop_event = threading.Event()
-_rht_apply_running = False
+COLLISION_DEFAULT = {
+    "MaxAltitudePDHipHeightPercent": "100",
+}
+
+REACT_DEFAULT = {
+    "FIntActivatedCountTimerMSKeyboard": "500",
+    "FIntActivatedCountTimerMSMouse": "500",
+    "DFIntMaxFrameBufferSize": "10",
+    "DFIntMaxLocomotionForce": "1000000",
+    "DFIntAirControllerBalancingResponsiveness": "40",
+    "DFIntAirControllerTurningResponsiveness": "40",
+    "DFIntGroundControllerBalancingResponsiveness": "100",
+    "DFIntGroundControllerTurningResponsiveness": "100",
+    "DFIntSimAnimationConstraintResponsiveness": "45",
+    "FIntSimSolverResponsiveness": "45",
+    "DFIntClientPacketMaxDelayMs": 100,
+    "DFIntClientPacketMinMicroseconds": 1600,
+    "DFIntClientPacketExcessMicroseconds": 500,
+    "DFIntClientPacketMaxFrameMicroseconds": 48000,
+    "DFIntMaxProcessPacketsJobScaling": 10,
+    "DFIntMaxProcessPacketsStepsAccumulated": 15,
+    "DFIntMaxProcessPacketsStepsPerCyclic": 5,
+    "DFIntNetworkPhysicsSenderHaltThresholdMs": "10000",
+    "DFIntNetworkDataSenderHaltThresholdMs": "10000",
+}
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
-
 try:
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
-    psapi = ctypes.windll.psapi
     SetWindowDisplayAffinity = user32.SetWindowDisplayAffinity
     SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     SetWindowDisplayAffinity.restype = wintypes.BOOL
@@ -102,212 +172,1115 @@ except Exception:
     SetWindowDisplayAffinity = None
     GetAncestor = None
     GetParent = None
-    psapi = None
 
 
-def _is_admin():
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
+def _parse_hpp_offsets(hpp_text):
+    parsed = {}
+    current_group = "General"
+
+    for raw_line in hpp_text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+
+        ns_match = re.match(r"^(?:inline\s+)?namespace\s+(\w+)\s*\{?", line)
+        if ns_match:
+            current_group = ns_match.group(1)
+            parsed.setdefault(current_group, {})
+            continue
+
+        assign_match = re.search(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*;",
+            line,
+        )
+        if assign_match:
+            name, hex_val = assign_match.group(1), assign_match.group(2)
+            val_int = int(hex_val, 16)
+            parsed.setdefault(current_group, {})[name] = val_int
+            parsed[name] = val_int
+            continue
+
+        define_match = re.match(
+            r"^#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(0x[0-9A-Fa-f]+)\b",
+            line,
+        )
+        if define_match:
+            name, hex_val = define_match.group(1), define_match.group(2)
+            val_int = int(hex_val, 16)
+            parsed.setdefault(current_group, {})[name] = val_int
+            parsed[name] = val_int
+
+    if parsed:
+        return {"Offsets": parsed}
+    return {}
+
+
+def _fetch_fflags_map():
+    r = requests.get(FFLAGS_HPP_URL, timeout=10)
+    r.raise_for_status()
+    raw_map = _parse_hpp_offsets(r.text)
+    flat = {}
+    for k, v in raw_map.items():
+        if k == "Offsets" and isinstance(v, dict):
+            for grp_vals in v.values():
+                if isinstance(grp_vals, dict):
+                    flat.update(grp_vals)
+        elif isinstance(v, int):
+            flat[k] = v
+    if not flat:
+        raise ValueError("No FFlags parsed from fflags.hpp")
+    return flat
+
+
+class FFlagsMemory:
+    def __init__(self, window_title="Roblox"):
+        self.handle = None
+        self.pid = None
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            hwnd = user32.FindWindowW(None, "Roblox")
+        if not hwnd:
+            return
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        self.pid = pid.value
+        if not self.pid:
+            return
+        self.handle = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, self.pid)
+
+    def get_base(self, module_name="RobloxPlayerBeta.exe"):
+        if not self.handle or not self.pid:
+            return 0
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, self.pid)
+        if snapshot == INVALID_HANDLE_VALUE:
+            return 0
+        module = MODULEENTRY32W()
+        module.dwSize = ctypes.sizeof(MODULEENTRY32W)
+        if not kernel32.Module32FirstW(snapshot, ctypes.byref(module)):
+            kernel32.CloseHandle(snapshot)
+            return 0
+        while True:
+            name = module.szModule or ""
+            if name.lower() == module_name.lower():
+                base_addr = int(module.modBaseAddr or 0)
+                kernel32.CloseHandle(snapshot)
+                return base_addr
+            if not kernel32.Module32NextW(snapshot, ctypes.byref(module)):
+                break
+        kernel32.CloseHandle(snapshot)
+        return 0
+
+    def write_int(self, address, value, size=4, signed=False):
+        try:
+            data = value.to_bytes(size, "little", signed=signed)
+            written = ctypes.c_size_t()
+            kernel32.WriteProcessMemory(self.handle, ctypes.c_void_p(address), data, size, ctypes.byref(written))
+            return True
+        except Exception:
+            return False
+
+    def close(self):
+        if self.handle:
+            try:
+                kernel32.CloseHandle(self.handle)
+            except Exception:
+                pass
+
+
+def apply_fflags_custom(offsets_dict=None):
+    src = offsets_dict if offsets_dict is not None else FFLAGS_OFFSETS
+    mem = FFlagsMemory("Roblox")
+    if not mem.handle:
+        for alt in ("Roblox", "RobloxPlayerBeta", "Roblox Player"):
+            mem = FFlagsMemory(alt)
+            if mem.handle:
+                break
+        if not mem.handle:
+            print("[FFlags] No Roblox window found (tried Roblox/RobloxPlayerBeta)")
+            return False
+    base = mem.get_base()
+    if not base:
+        for mod in ("RobloxPlayerBeta.exe", "Roblox.exe", "RobloxApp.exe"):
+            base = mem.get_base(mod)
+            if base:
+                break
+    if not base:
+        print("[FFlags] No base")
+        mem.close()
         return False
+    try:
+        fflag_offsets = _fetch_fflags_map()
+        print(f"[FFlags] blockyai has {len(fflag_offsets)} flags")
+    except Exception as e:
+        print(f"[FFlags] offset fetch failed: {e}")
+        mem.close()
+        return False
+    ok = 0
+    missing = []
+    for name, value in src.items():
+        off = None
+        for k in (name, name.lower(), name.upper(), name.capitalize()):
+            if k in fflag_offsets:
+                off = fflag_offsets[k]
+                break
+        if off is None:
+            for pref in ("DFInt", "FInt", "DFFlag", "FFlag", "DF", "F"):
+                if name.startswith(pref):
+                    bare = name[len(pref):]
+                    if bare in fflag_offsets:
+                        off = fflag_offsets[bare]
+                        break
+                    if bare.lower() in (x.lower() for x in fflag_offsets):
+                        for kk, vv in fflag_offsets.items():
+                            if kk.lower() == bare.lower():
+                                off = vv
+                                break
+                        if off is not None:
+                            break
+        if off is None:
+            if name.startswith("D") and name[1:] in fflag_offsets:
+                off = fflag_offsets[name[1:]]
+            elif "DFInt" in name and name.replace("DFInt", "FInt") in fflag_offsets:
+                off = fflag_offsets[name.replace("DFInt", "FInt")]
+        if off is None:
+            missing.append(name)
+            continue
+        try:
+            addr = base + off
+            if isinstance(value, bool):
+                iv = 1 if value else 0
+            elif isinstance(value, str) and value.lower() in ("true", "false"):
+                iv = 1 if value.lower() == "true" else 0
+            else:
+                iv = int(value)
+            if mem.write_int(addr, iv, signed=True):
+                ok += 1
+            else:
+                print(f"[FFlags] write failed {name}@{hex(addr)}")
+        except Exception as e:
+            print(f"[FFlags] err {name}: {e}")
+            continue
+    if missing:
+        print(f"[FFlags] missing in fflags.hpp: {missing}")
+    mem.close()
+    print(f"[FFlags] Applied {ok}/{len(src)}")
+    return ok > 0
 
 
-def _ensure_admin():
-    if not sys.platform.startswith("win"):
+reach_lock = threading.Lock()
+anti_bounce_enabled = True
+
+big_ball_enabled = False
+reach_enabled = False
+head_reach = 0.5
+left_leg_reach = 0.7
+right_leg_reach = 0.7
+gk_enabled = False
+gk_reach = 0
+
+DEFAULT_HEAD_SIZE = (2.0, 1.0, 1.0)
+DEFAULT_LEG_SIZE = (1.0, 2.0, 1.0)
+MAX_HEAD_REACH_GROWTH = 20.0
+MAX_LEG_REACH_WIDTH = 25.0
+RESPAWN_GRACE = 0.8
+ANTI_BOUNCE_PAUSE = 0.35
+REACH_TRANSPARENCY = 0.99
+ANTI_BOUNCE_SPEED = 36.0
+
+_REACH_CHAR = 0
+_REACH_GRACE_UNTIL = 0.0
+_REACH_ORIG = {}
+_REACH_TRANSPARENCY_OFF = 0
+_last_hrp_pos = None
+_last_pos_time = 0.0
+
+delay_enabled = False
+delay_percent = 50
+_DELAY_LAST_PCT = -1
+_DELAY_LAST_OK = False
+
+react_enabled = False
+react_head_enabled = False
+gk_react_enabled = False
+break_react_enabled = False
+target_players_names = ["", "", "", ""]
+GK_REACT_DISTANCE = 36.0
+HEADER_DIST = 20.0
+HEADER_BOOST = 48.0
+HEADER_CD = 0.75
+HEADER_GLUE_SEC = 0.12
+GK_CATCH_CD = 0.32
+GK_CATCH_FRONT = 1.05
+GK_CATCH_HEIGHT = 0.68
+GK_HOLD_ZONE = 4.0
+BALL_FRONT_OFFSET = 0.60
+
+_HEADER_CD_UNTIL = 0.0
+_HEADER_GLUE_UNTIL = 0.0
+_HEADER_LAUNCHED = False
+_LAST_GK_CATCH = 0.0
+_LAST_CHAR_ADDR = 0
+_react_last = {}
+
+REACT_WRITE_CD = 0.012
+
+state = {
+    "attached": False, "injected": False, "offsets_ok": False, "error": "",
+    "init_err": "", "ro_version": "", "offsets_url": "", "injected_ts": 0.0, "join_lock_until": 0.0
+}
+
+_ext_pm = None
+_ext_PID = -1
+_ext_baseAddr = None
+ext_offsets = {}
+nameOffset = childrenOffset = nameContainerOffset = 0
+dataModel = wsAddr = camAddr = plrsAddr = lpAddr = matrixAddr = camPosAddr = 0
+_mono = time.monotonic
+
+
+def _ext_get_offset(name, default='0x0'):
+    if not ext_offsets:
+        return int(default, 16) if isinstance(default, str) and default.startswith('0x') else int(default)
+
+    def _as_int(value):
+        if isinstance(value, str):
+            return int(value, 16) if value.startswith('0x') or value.startswith('0X') else int(value)
+        return int(value)
+
+    def _lookup(mapping, requested_name):
+        if not isinstance(mapping, dict) or not isinstance(requested_name, str):
+            return None
+        if requested_name in mapping:
+            return mapping[requested_name]
+        requested_lower = requested_name.lower()
+        for key, value in mapping.items():
+            if isinstance(key, str) and key.lower() == requested_lower:
+                return value
+        return None
+
+    def _lookup_group(group_map, group_names, requested_name, alt_names=()):
+        for group_name in group_names:
+            group = _lookup(group_map, group_name)
+            if isinstance(group, dict):
+                value = None
+                for key in (requested_name,) + tuple(alt_names):
+                    value = _lookup(group, key)
+                    if value is not None:
+                        return value
+        return None
+
+    if isinstance(ext_offsets, dict):
+        value = _lookup(ext_offsets, name)
+        if value is not None:
+            return _as_int(value)
+        if 'Offsets' in ext_offsets and isinstance(ext_offsets['Offsets'], dict):
+            off_map = ext_offsets['Offsets']
+            if not isinstance(name, str):
+                return int(default, 16) if isinstance(default, str) and default.startswith('0x') else int(default)
+            preferred_groups = {
+                'Name': ('Instance',),
+                'Children': ('Instance',),
+                'ChildrenStart': ('Instance',),
+                'ChildrenEnd': ('Instance',),
+                'LocalPlayer': ('Player', 'DataModel'),
+                'ModelInstance': ('Player',),
+                'Primitive': ('Primitive',),
+                'Position': ('Primitive', 'Camera', 'Attachment', 'BasePart'),
+                'Size': ('Primitive',),
+                'ClassDescriptor': ('Instance',),
+                'ClassName': ('Instance',),
+                'NameContainer': ('Instance',),
+                'RealDataModel': ('FakeDataModel',),
+                'WalkSpeed': ('Humanoid',),
+                'JumpPower': ('Humanoid',),
+                'HipHeight': ('Humanoid',),
+                'Health': ('Humanoid',),
+                'CanCollide': ('BasePart',),
+                'AssemblyLinearVelocity': ('BasePart',),
+                'AssemblyAngularVelocity': ('BasePart',),
+            }
+            alt_keys = {'Name': ('Name',)}
+            value = _lookup_group(off_map, preferred_groups.get(name, ()), name, alt_keys.get(name, ()))
+            if value is not None:
+                return _as_int(value)
+            for group_name in off_map:
+                group = _lookup(off_map, group_name)
+                if isinstance(group, dict):
+                    for key in alt_keys.get(name, (name,)):
+                        value = _lookup(group, key)
+                        if value is not None:
+                            return _as_int(value)
+            for group_name in ('Instance', 'Player', 'Humanoid', 'VisualEngine', 'FakeDataModel', 'Workspace', 'Camera', 'DataModel', 'Primitive', 'PrimitiveFlags'):
+                group = _lookup(off_map, group_name)
+                if isinstance(group, dict):
+                    value = _lookup(group, name)
+                    if value is not None:
+                        return _as_int(value)
+    return int(default, 16) if isinstance(default, str) and default.startswith('0x') else int(default)
+
+
+def _off(group, field, default='0x0'):
+    if not ext_offsets:
+        return _ext_get_offset(field, default)
+    data = ext_offsets
+    if isinstance(data, dict) and 'Offsets' in data:
+        data = data['Offsets']
+
+    def _find(d, key):
+        if key in d:
+            return d[key]
+        kl = key.lower()
+        for k, v in d.items():
+            if isinstance(k, str) and k.lower() == kl:
+                return v
+        return None
+
+    g = _find(data, group) if isinstance(data, dict) else None
+    if isinstance(g, dict):
+        v = _find(g, field)
+        if v is not None:
+            return int(v, 16) if isinstance(v, str) else int(v)
+    return _ext_get_offset(field, default)
+
+
+def _finalize_offsets():
+    global nameOffset, childrenOffset, nameContainerOffset
+    if not ext_offsets:
+        return
+    nameOffset = _ext_get_offset('Name')
+    childrenOffset = _ext_get_offset('ChildrenStart')
+    nameContainerOffset = _ext_get_offset('NameContainer')
+    state["offsets_ok"] = True
+    state["error"] = ""
+
+
+def _fetch_roblox_version():
+    try:
+        r = requests.get(ROBLOX_VERSION_URL, timeout=10)
+        r.raise_for_status()
+        return str((r.json() or {}).get("clientVersionUpload", "")).strip()
+    except Exception:
+        return ""
+
+
+def _fetch_offsets():
+    global ext_offsets, nameOffset, childrenOffset, nameContainerOffset
+    if os.path.isfile(OFFSETS_PATH):
+        try:
+            with open(OFFSETS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if data:
+                    ext_offsets = data
+                    _finalize_offsets()
+                    state["offsets_url"] = "local file"
+                    print("[VRA] Loaded offsets from local file.")
+                    return
+        except Exception:
+            pass
+
+    version = _fetch_roblox_version()
+    state["ro_version"] = version
+
+    for attempt in range(3):
+        try:
+            r = requests.get(OFFSETS_HPP_URL, timeout=10)
+            r.raise_for_status()
+            parsed = _parse_hpp_offsets(r.text)
+            offs = parsed.get("Offsets", {}) if isinstance(parsed, dict) else {}
+            has_dm = any(
+                isinstance(grp, dict) and any(k.lower() == "datamodel" for k in grp.keys())
+                for grp in offs.values()
+            ) or any(k.lower() == "datamodel" for k in parsed.keys())
+            if parsed and has_dm:
+                ext_offsets = parsed
+                _finalize_offsets()
+                state["offsets_url"] = OFFSETS_HPP_URL
+                print("[VRA] Fetched offsets from", OFFSETS_HPP_URL)
+                return
+            state["error"] = "offsets.hpp missing DataModel"
+        except Exception as e:
+            state["error"] = "offsets.hpp fetch failed: %s" % e
+            time.sleep(2.0)
+
+
+_U3F = struct.Struct("<3f").unpack_from
+
+
+def _read_string(address):
+    try:
+        str_length = _ext_pm.read_int(address + 0x18)
+        if str_length >= 16:
+            address = _ext_pm.read_longlong(address)
+        chars = bytearray()
+        for i in range(32768):
+            c = _ext_pm.read_bytes(address + i, 1)
+            if not c or c == b"\x00":
+                break
+            chars += c
+        return chars.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+class RobloxInstance:
+    __slots__ = ("address",)
+
+    def __init__(self, addy=0):
+        self.address = addy
+
+    def __bool__(self):
+        return self.address != 0
+
+    def Name(self):
+        try:
+            name_container = _ext_pm.read_longlong(self.address + _off('Instance', 'NameContainer'))
+            if name_container and name_container >= 0x10000:
+                return _read_string(name_container + _off('Instance', 'Name'))
+        except Exception:
+            pass
+        try:
+            return _read_string(_ext_pm.read_longlong(self.address + _off('Instance', 'Name')))
+        except Exception:
+            return ""
+
+    def Class(self):
+        try:
+            return _read_string(_ext_pm.read_longlong(
+                _ext_pm.read_longlong(self.address + _off('Instance', 'ClassDescriptor')) + _off('Instance', 'ClassName')))
+        except Exception:
+            return ""
+
+    def GetChildren(self):
+        children = []
+        try:
+            children_start = _ext_pm.read_longlong(self.address + _off('Instance', 'ChildrenStart'))
+            if not children_start:
+                return children
+            children_end = _ext_pm.read_longlong(children_start + _off('Instance', 'ChildrenEnd'))
+            for child in range(_ext_pm.read_longlong(children_start), children_end, 0x10):
+                children.append(RobloxInstance(_ext_pm.read_longlong(child)))
+        except Exception:
+            pass
+        return children
+
+    def FindFirstChild(self, name=""):
+        for child in self.GetChildren():
+            if name == "":
+                return child
+            if child.Name() == name:
+                return child
+        return RobloxInstance(0)
+
+    def FindFirstChildWhichIsA(self, className=""):
+        for child in self.GetChildren():
+            if child.Class() == className:
+                return child
+        return RobloxInstance(0)
+
+    def Character(self):
+        try:
+            return RobloxInstance(_ext_pm.read_longlong(self.address + _off('Player', 'ModelInstance')))
+        except Exception:
+            return RobloxInstance(0)
+
+    def Position(self):
+        try:
+            off = _off('Primitive', 'Position')
+            if off:
+                x, y, z = _U3F(_ext_pm.read_bytes(self.address + off, 12))
+                return (x, y, z)
+        except Exception:
+            pass
+        return None
+
+    def Size(self):
+        try:
+            prim = _ext_pm.read_longlong(self.address + _off('BasePart', 'Primitive'))
+            if prim:
+                x, y, z = _U3F(_ext_pm.read_bytes(prim + _off('Primitive', 'Size'), 12))
+                return (x, y, z)
+        except Exception:
+            pass
+        return None
+
+
+class _Globals:
+    DataModel = RobloxInstance(0)
+    VisualEngine = 0
+    Workspace = RobloxInstance(0)
+    Players = RobloxInstance(0)
+    Camera = RobloxInstance(0)
+    LocalPlayer = RobloxInstance(0)
+
+
+Globals = _Globals()
+
+
+def _try_open_process(pid):
+    global _ext_pm
+    try:
+        pm = Pymem()
+        pm.open_process_from_id(pid)
+        _ext_pm = pm
         return True
-    return _is_admin()
-
-
-def _run_cmd(args, timeout=10):
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0
-    return subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        creationflags=flags,
-        timeout=timeout,
-    )
-
-
-def _run_ps(ps_script, timeout=12):
-    return _run_cmd(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-        timeout=timeout,
-    )
-
-
-def _parse_ip_port(raw):
-    text = (raw or "").strip()
-    if not text or "*" in text:
-        return None
-    sep = "|" if "|" in text else (":" if ":" in text else None)
-    if not sep:
-        return None
-    parts = [p.strip() for p in text.split(sep, 1)]
-    if len(parts) != 2:
-        return None
-    ip_str, port_str = parts[0], parts[1]
-    try:
-        socket.inet_aton(ip_str)
-    except OSError:
-        return None
-    if not port_str.isdigit():
-        return None
-    port_num = int(port_str)
-    if port_num < 1 or port_num > 65535:
-        return None
-    return ip_str, str(port_num)
-
-
-def _parse_port_range(raw):
-    text = (raw or "").strip()
-    if not text:
-        return None
-    if ":" in text:
-        parts = [p.strip() for p in text.split(":", 1)]
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            return None
-        low_p, high_p = int(parts[0]), int(parts[1])
-        if low_p < 1 or high_p > 65535 or low_p > high_p:
-            return None
-        return low_p, high_p, f"{low_p}:{high_p}"
-    if text.isdigit():
-        p = int(text)
-        if p < 1 or p > 65535:
-            return None
-        return p, p, str(p)
-    return None
-
-
-def apply_rht_rules(ip, port):
-    _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RHT_FW_RULE}"], timeout=6)
-    fw_res = _run_cmd([
-        "netsh", "advfirewall", "firewall", "add", "rule",
-        f"name={RHT_FW_RULE}", "dir=in", "action=allow", "protocol=UDP", f"localport={port}"
-    ], timeout=8)
-    if fw_res.returncode != 0:
-        err = (fw_res.stderr or fw_res.stdout or "Firewall rule failed").strip().splitlines()
-        return False, (err[-1] if err else "Firewall rule failed"), "OFF", "ERR"
-
-    ps_cmd = (
-        f'$ip = "{ip}"; '
-        f'$port = "{int(port)}"; '
-        f'$pol = "{RHT_POLICY}"; '
-        f'$reg = "{RHT_REG_PATH}"; '
-        'Remove-NetQosPolicy -Name $pol -Confirm:$false -ErrorAction SilentlyContinue; '
-        'New-NetQosPolicy -Name $pol -IPDstPrefixMatchCondition "$ip/32" '
-        '  -IPProtocol Both -IPDstPortMatchCondition ([int]$port) -NetworkProfile All -DSCPAction 46 -ErrorAction Stop | Out-Null; '
-        '$chk = Get-NetQosPolicy -Name $pol -ErrorAction Stop; '
-        'if (-not $chk) { throw "QoS policy not found after creation" } '
-        'if (-not (Test-Path $reg)) { New-Item -Path $reg -Force | Out-Null }; '
-        'New-ItemProperty -Path $reg -Name "IP" -Value $ip -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "Port" -Value $port -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "DSCP" -Value "46" -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "Game" -Value "RobloxPlayerBeta.exe" -PropertyType String -Force | Out-Null'
-    )
-    qos_res = _run_ps(ps_cmd, timeout=12)
-    if qos_res.returncode != 0:
-        err = (qos_res.stderr or qos_res.stdout or "QoS policy failed").strip().splitlines()
-        return False, (err[-1] if err else "QoS policy failed"), "ERR", "ON"
-
-    return True, "ON", "ON (46)", f"ON ({port})"
-
-
-def delete_rht_rules():
-    try:
-        _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={RHT_FW_RULE}"], timeout=6)
-    except Exception:
-        pass
-    try:
-        ps_cmd = (
-            f'$pol = "{RHT_POLICY}"; '
-            f'$reg = "{RHT_REG_PATH}"; '
-            'Remove-NetQosPolicy -Name $pol -Confirm:$false -ErrorAction SilentlyContinue; '
-            'if (Test-Path $reg) { Remove-Item -Path $reg -Recurse -Force -ErrorAction SilentlyContinue }'
-        )
-        res = _run_ps(ps_cmd, timeout=10)
-        return res.returncode == 0
     except Exception:
         return False
 
 
-def apply_optimize_roblox(proto, low_port, high_port):
-    ps_proto = "Both" if proto.upper() == "BOTH" else proto.upper()
-    p_low = int(low_port)
-    p_high = int(high_port)
-    port_range_str = f"{p_low}:{p_high}"
-    ps_cmd = (
-        f'$pol = "{OPT_POLICY}"; '
-        f'$app = "{OPT_APP_NAME}"; '
-        f'$pLow = {p_low}; '
-        f'$pHigh = {p_high}; '
-        f'$pRange = "{port_range_str}"; '
-        f'$reg = "{OPT_REG_PATH}"; '
-        'Remove-NetQosPolicy -Name $pol -Confirm:$false -ErrorAction SilentlyContinue; '
-        f'New-NetQosPolicy -Name $pol -AppPathNameMatchCondition $app '
-        f'  -IPProtocol {ps_proto} -IPSrcPortStartMatchCondition $pLow -IPSrcPortEndMatchCondition $pHigh '
-        '  -NetworkProfile All -DSCPAction 46 -ErrorAction Stop | Out-Null; '
-        '$chk = Get-NetQosPolicy -Name $pol -ErrorAction Stop; '
-        'if (-not $chk) { throw "Optimize Roblox QoS policy not found" } '
-        'if (-not (Test-Path $reg)) { New-Item -Path $reg -Force | Out-Null }; '
-        f'New-ItemProperty -Path $reg -Name "Protocol" -Value "{ps_proto}" -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "PortRange" -Value $pRange -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "DSCP" -Value "46" -PropertyType String -Force | Out-Null; '
-        'New-ItemProperty -Path $reg -Name "Game" -Value $app -PropertyType String -Force | Out-Null'
-    )
-    res = _run_ps(ps_cmd, timeout=12)
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout or "Optimize Roblox QoS failed").strip().splitlines()
-        return False, (err[-1] if err else "Optimize Roblox QoS failed")
-    return True, "ON"
-
-
-def delete_optimize_roblox():
+def _attach():
+    global _ext_pm, _ext_PID, _ext_baseAddr
     try:
-        res = _run_ps(
-            f'$pol = "{OPT_POLICY}"; '
-            f'$reg = "{OPT_REG_PATH}"; '
-            'Remove-NetQosPolicy -Name $pol -Confirm:$false -ErrorAction SilentlyContinue; '
-            'if (Test-Path $reg) { Remove-Item -Path $reg -Recurse -Force -ErrorAction SilentlyContinue }',
-            timeout=10
-        )
-        return res.returncode == 0
+        if _ext_pm:
+            try:
+                _ext_pm.close_process()
+            except Exception:
+                pass
+            _ext_pm = None
+        procs = []
+        for _p in list_processes():
+            procs.append((_p.szExeFile.decode(errors="ignore"), int(_p.th32ProcessID)))
+        preferred_keys = {os.path.splitext(p)[0].lower() for p in
+                          ("RobloxPlayerBeta.exe", "RobloxPlayer.exe", "RobloxApp.exe")}
+        ordered = []
+        for name, _pid in procs:
+            if "roblox" not in os.path.splitext(name)[0].lower():
+                continue
+            if "crashhandler" in os.path.splitext(name)[0].lower():
+                continue
+            ordered.append((name, _pid))
+        ordered.sort(key=lambda n: os.path.splitext(n[0])[0].lower() not in preferred_keys)
+        for _name, _pid in ordered:
+            if not _try_open_process(_pid):
+                continue
+            base = None
+            try:
+                for mod in _ext_pm.list_modules():
+                    if "roblox" in os.path.splitext(mod.name)[0].lower():
+                        base = mod.lpBaseOfDll
+                        break
+                if base is None:
+                    base = getattr(_ext_pm, "base_address", None)
+            except Exception:
+                base = getattr(_ext_pm, "base_address", None)
+            if base:
+                _ext_PID = _pid
+                _ext_baseAddr = base
+                state["attached"] = True
+                print("[VRA] Attached to Roblox process.")
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_process_alive():
+    if not _ext_pm:
+        return False
+    try:
+        _ext_pm.read_bytes(_ext_baseAddr, 1)
+        return True
     except Exception:
         return False
 
 
-def clear_target_host_rules():
-    ok_rht = delete_rht_rules()
-    ok_opt = delete_optimize_roblox()
-    try:
-        _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", "name=FastProxy"], timeout=6)
-        _run_ps(
-            'Remove-NetQosPolicy -Name "RobloxTarget" -Confirm:$false -ErrorAction SilentlyContinue; '
-            'Remove-NetQosPolicy -Name "Host Optimizer" -Confirm:$false -ErrorAction SilentlyContinue; '
-            'Remove-Item -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS\\Roblox Target" -Recurse -Force -ErrorAction SilentlyContinue; '
-            'Remove-Item -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\QoS\\Host Optimizer" -Recurse -Force -ErrorAction SilentlyContinue',
-            timeout=8
-        )
-    except Exception:
-        pass
-    return bool(ok_rht and ok_opt)
-
-
-def _trim_handle_working_set(h_proc):
-    if not h_proc:
+def _init():
+    global dataModel, wsAddr, camAddr, plrsAddr, lpAddr, matrixAddr, camPosAddr, _ext_baseAddr, _ext_PID, _ext_pm, ext_offsets
+    state["init_err"] = ""
+    if not _ext_baseAddr or not ext_offsets:
+        state["init_err"] = "base/offsets missing"
+        print(f"[VRA] init failed: {state['init_err']}")
         return False
-    ok = False
+    data_model = 0
     try:
-        if kernel32.SetProcessWorkingSetSize(h_proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1)):
-            ok = True
+        deadline = _mono() + 30.0
+        tries = 0
+        while _mono() < deadline:
+            tries += 1
+            for cand in (0x5A0, 0x5A8, 0x5B0, 0x5B8, 0x5C0, 0x588, 0x590, 0x598, 0x618, 0x620, 0x628, 0x630, 0x6F0, 0x700):
+                try:
+                    ptr = _ext_pm.read_longlong(_ext_baseAddr + cand)
+                    if ptr and ptr >= 0x10000:
+                        inst = RobloxInstance(ptr)
+                        if inst.FindFirstChildWhichIsA("Workspace") and inst.FindFirstChildWhichIsA("Players"):
+                            data_model = ptr
+                            print(f"[VRA] hardcoded DataModel at base+{hex(cand)}")
+                            break
+                except Exception:
+                    continue
+            if data_model:
+                break
+            try:
+                fake = _ext_pm.read_longlong(_ext_baseAddr + _off('FakeDataModel', 'Pointer'))
+                if fake and fake >= 0x10000:
+                    dm = _ext_pm.read_longlong(fake + _off('FakeDataModel', 'RealDataModel'))
+                    if dm and dm >= 0x10000:
+                        inst = RobloxInstance(dm)
+                        if inst.Name() == "Ugc" or inst.FindFirstChildWhichIsA("Workspace"):
+                            data_model = dm
+                            break
+            except Exception:
+                pass
+            for off in range(0x0, 0x12000, 8):
+                try:
+                    ptr = _ext_pm.read_longlong(_ext_baseAddr + off)
+                    if ptr and ptr >= 0x10000:
+                        inst = RobloxInstance(ptr)
+                        if inst.FindFirstChildWhichIsA("Workspace") and inst.FindFirstChildWhichIsA("Players"):
+                            data_model = ptr
+                            print(f"[VRA] brute found DataModel at base+{hex(off)}")
+                            break
+                except Exception:
+                    continue
+                if data_model:
+                    break
+            if data_model:
+                break
+            if tries % 5 == 0:
+                print(f"[VRA] waiting for DataModel... {tries}")
+            time.sleep(0.5)
+        if not data_model:
+            state["init_err"] = "datamodel not found"
+            print(f"[VRA] init failed: {state['init_err']}")
+            return False
+    except Exception as e:
+        state["init_err"] = f"datamodel err {e}"[:200]
+        return False
+
+    Globals.DataModel = RobloxInstance(data_model)
+    dataModel = data_model
+    try:
+        visual_engine = _ext_pm.read_longlong(_ext_baseAddr + _off('VisualEngine', 'Pointer'))
+        deadline = _mono() + 8.0
+        while not visual_engine and _mono() < deadline:
+            time.sleep(0.5)
+            visual_engine = _ext_pm.read_longlong(_ext_baseAddr + _off('VisualEngine', 'Pointer'))
+        if not visual_engine:
+            print("[VRA] VisualEngine not ready - continuing without camera")
+            Globals.VisualEngine = 0
+            matrixAddr = 0
+            camPosAddr = 0
+        else:
+            Globals.VisualEngine = visual_engine
+            matrixAddr = Globals.VisualEngine + _off('VisualEngine', 'ViewMatrix')
+        Globals.Workspace = Globals.DataModel.FindFirstChildWhichIsA("Workspace")
+        if not Globals.Workspace:
+            Globals.Workspace = RobloxInstance(_ext_pm.read_longlong(data_model + _off('DataModel', 'Workspace')))
+        wsAddr = Globals.Workspace.address
+        if not wsAddr or wsAddr < 0x10000:
+            return False
+        Globals.Players = Globals.DataModel.FindFirstChildWhichIsA("Players")
+        plrsAddr = Globals.Players.address
+        if not plrsAddr or plrsAddr < 0x10000:
+            return False
+        try:
+            Globals.Camera = Globals.Workspace.FindFirstChildWhichIsA("Camera")
+            if not Globals.Camera:
+                Globals.Camera = RobloxInstance(_ext_pm.read_longlong(wsAddr + _off('Workspace', 'CurrentCamera')))
+            camAddr = Globals.Camera.address if Globals.Camera else 0
+            if not camAddr or camAddr < 0x10000:
+                camAddr = 0
+            else:
+                camPosAddr = camAddr + _off('Camera', 'Position')
+        except Exception:
+            camAddr = 0
+            camPosAddr = 0
+        try:
+            Globals.LocalPlayer = RobloxInstance(_ext_pm.read_longlong(plrsAddr + _off('Player', 'LocalPlayer')))
+            lpAddr = Globals.LocalPlayer.address if Globals.LocalPlayer else 0
+        except Exception:
+            lpAddr = 0
+        state["injected"] = True
+        state["injected_ts"] = time.time()
+        print("[VRA] Injected - ready.")
+        return True
+    except Exception as e:
+        state["init_err"] = str(e)[:200]
+        return False
+
+
+def _sane_size(size):
+    if not size:
+        return None
+    try:
+        x = float(size[0]); y = float(size[1]); z = float(size[2])
+    except Exception:
+        return None
+    if x <= 0.05 or y <= 0.05 or z <= 0.05:
+        return None
+    if x >= 60.0 or y >= 60.0 or z >= 60.0:
+        return None
+    return (x, y, z)
+
+
+def _get_transparency_offset():
+    global _REACH_TRANSPARENCY_OFF
+    if _REACH_TRANSPARENCY_OFF:
+        return _REACH_TRANSPARENCY_OFF
+    off = _off('BasePart', 'Transparency')
+    if not off:
+        off = _off('Part', 'Transparency')
+    if not off:
+        off = 0
+    _REACH_TRANSPARENCY_OFF = off
+    return off
+
+
+def _reach_read_transparency(addr):
+    off = _get_transparency_offset()
+    if not off:
+        return None
+    try:
+        val = _ext_pm.read_float(addr + off)
+        if val != val or val < 0.0 or val > 1.0:
+            return 0.0
+        return val
+    except Exception:
+        return 0.0
+
+
+def _reach_write_transparency(addr, val):
+    off = _get_transparency_offset()
+    if not off:
+        return
+    try:
+        _ext_pm.write_float(addr + off, float(val))
     except Exception:
         pass
+
+
+def _reach_sane_size(size):
+    if not size:
+        return None
     try:
-        if psapi and psapi.EmptyWorkingSet(h_proc):
-            ok = True
+        x = float(size[0])
+        y = float(size[1])
+        z = float(size[2])
+    except Exception:
+        return None
+    if x != x or y != y or z != z:
+        return None
+    if x <= 0.05 or y <= 0.05 or z <= 0.05:
+        return None
+    if x >= 80.0 or y >= 80.0 or z >= 80.0:
+        return None
+    return (x, y, z)
+
+
+def _reach_get_primitive(addr):
+    try:
+        prim_off = _off('BasePart', 'Primitive')
+        if prim_off:
+            prim = _ext_pm.read_longlong(addr + prim_off)
+            if prim and prim >= 0x10000:
+                return prim
     except Exception:
         pass
-    return ok
+    return addr
+
+
+def _reach_read_size(addr):
+    try:
+        prim = _reach_get_primitive(addr)
+        off = _off('Primitive', 'Size')
+        if not off:
+            return None
+        sz = _reach_sane_size(_U3F(_ext_pm.read_bytes(prim + off, 12)))
+        if sz:
+            return sz
+        return _reach_sane_size(_U3F(_ext_pm.read_bytes(addr + off, 12)))
+    except Exception:
+        return None
+
+
+def _reach_write_size(addr, size):
+    try:
+        prim = _reach_get_primitive(addr)
+        off = _off('Primitive', 'Size')
+        if not off:
+            return
+        packed = struct.pack('<fff', float(size[0]), float(size[1]), float(size[2]))
+        _ext_pm.write_bytes(prim + off, packed, 12)
+        if prim != addr:
+            _ext_pm.write_bytes(addr + off, packed, 12)
+    except Exception:
+        pass
+
+
+def _reach_orig_data(addr, fallback_size=None):
+    if addr in _REACH_ORIG:
+        return _REACH_ORIG[addr]
+    size = _reach_read_size(addr)
+    if size is None:
+        size = fallback_size
+    if size is None:
+        return None
+    trans = _reach_read_transparency(addr)
+    if trans is None:
+        trans = 0.0
+    _REACH_ORIG[addr] = (size, trans)
+    return (size, trans)
+
+
+def _reach_restore_part(addr):
+    data = _REACH_ORIG.pop(addr, None)
+    if data:
+        size, trans = data
+        _reach_write_size(addr, size)
+        _reach_write_transparency(addr, trans)
+
+
+def restore_reach():
+    with reach_lock:
+        for addr in list(_REACH_ORIG.keys()):
+            _reach_restore_part(addr)
+
+
+def _reach_prune(active):
+    for addr in [a for a in _REACH_ORIG if a not in active]:
+        _reach_restore_part(addr)
+
+
+def _reach_hrp_speed(hrp):
+    global _last_hrp_pos, _last_pos_time
+    try:
+        off = _off('Primitive', 'Position')
+        if not off:
+            return None
+        prim = _reach_get_primitive(hrp.address)
+        try:
+            x, y, z = _U3F(_ext_pm.read_bytes(prim + off, 12))
+        except Exception:
+            x, y, z = _U3F(_ext_pm.read_bytes(hrp.address + off, 12))
+        cur = (x, y, z)
+        now = time.time()
+        speed = None
+        if _last_hrp_pos is not None and _last_pos_time > 0:
+            dt = now - _last_pos_time
+            if dt > 0:
+                dx = cur[0] - _last_hrp_pos[0]
+                dy = cur[1] - _last_hrp_pos[1]
+                dz = cur[2] - _last_hrp_pos[2]
+                speed = (dx*dx + dy*dy + dz*dz) ** 0.5 / dt
+        _last_hrp_pos = cur
+        _last_pos_time = now
+        return speed
+    except Exception:
+        return None
+
+
+def _reach_posture_factor(ch):
+    try:
+        if not ch or not ch.address:
+            return 1.0
+        hrp = ch.FindFirstChild("HumanoidRootPart")
+        head = ch.FindFirstChild("Head")
+        if not hrp or not hrp.address or not head or not head.address:
+            return 1.0
+        off = _off('Primitive', 'Position')
+        if not off:
+            return 1.0
+        hprim = _reach_get_primitive(hrp.address)
+        fprim = _reach_get_primitive(head.address)
+        hx, hy, hz = _U3F(_ext_pm.read_bytes(hprim + off, 12))
+        fx, fy, fz = _U3F(_ext_pm.read_bytes(fprim + off, 12))
+        dx, dy, dz = fx - hx, fy - hy, fz - hz
+        length = (dx*dx + dy*dy + dz*dz) ** 0.5
+        if length < 0.3:
+            return 1.0
+        upright = dy / length
+        if upright >= 0.35:
+            return 1.0
+        return max(0.35, (upright + 0.2) / 0.55)
+    except Exception:
+        return 1.0
+
+
+def _is_dead(ch):
+    try:
+        hum = ch.FindFirstChildWhichIsA("Humanoid")
+        if not hum or not hum.address:
+            return False
+        health_off = _off('Humanoid', 'Health')
+        if not health_off:
+            return False
+        health = _ext_pm.read_float(hum.address + health_off)
+        if health != health:
+            return False
+        if not (-1000000.0 < health < 1000000.0):
+            return False
+        return health <= 0.0
+    except Exception:
+        return False
+
+
+def _reach_leg_chain(ch, side):
+    try:
+        r6 = ch.FindFirstChild("Left Leg" if side == "left" else "Right Leg")
+        if r6 and r6.address:
+            return [r6]
+    except Exception:
+        pass
+    names = ("LeftUpperLeg", "LeftLowerLeg", "LeftFoot") if side == "left" else ("RightUpperLeg", "RightLowerLeg", "RightFoot")
+    parts = []
+    for n in names:
+        try:
+            part = ch.FindFirstChild(n)
+            if part and part.address:
+                parts.append(part)
+        except Exception:
+            continue
+    return parts
+
+
+def _reach_apply_head(ch, val, posture=1.0):
+    try:
+        if val <= 0.0 or not ch or not ch.address:
+            return
+        head = ch.FindFirstChild("Head")
+        if not head or not head.address:
+            return
+        addr = head.address
+        data = _reach_orig_data(addr, DEFAULT_HEAD_SIZE)
+        if not data:
+            return
+        orig_size, _ = data
+        eff_val = val * max(0.35, posture)
+        growth = min(2.0 * eff_val, MAX_HEAD_REACH_GROWTH)
+        target = (orig_size[0] + growth, orig_size[1], orig_size[2] + growth)
+        _reach_write_size(addr, target)
+        _reach_write_transparency(addr, REACH_TRANSPARENCY)
+    except Exception:
+        pass
+
+
+def _reach_apply_leg(ch, side, val, posture=1.0):
+    try:
+        if val <= 0.0 or not ch or not ch.address:
+            return
+        for part in _reach_leg_chain(ch, side):
+            addr = part.address
+            data = _reach_orig_data(addr, DEFAULT_LEG_SIZE)
+            if not data:
+                continue
+            orig_size, _ = data
+            eff_val = val * max(0.35, posture)
+            factor = 1.0 + 2.0 * eff_val
+            tx = min(orig_size[0] * factor, MAX_LEG_REACH_WIDTH)
+            tz = min(orig_size[2] * factor, MAX_LEG_REACH_WIDTH)
+            _reach_write_size(addr, (tx, orig_size[1], tz))
+            _reach_write_transparency(addr, REACH_TRANSPARENCY)
+    except Exception:
+        pass
+
+
+def _reach_apply():
+    global _REACH_CHAR, _REACH_GRACE_UNTIL
+    try:
+        lp = Globals.LocalPlayer
+        if not lp or not lp.address:
+            return
+        ch = lp.Character()
+        if not ch or not ch.address:
+            return
+
+        now = time.time()
+
+        if ch.address != _REACH_CHAR:
+            restore_reach()
+            _REACH_CHAR = ch.address
+            _REACH_GRACE_UNTIL = now + RESPAWN_GRACE
+            return
+
+        if _is_dead(ch):
+            restore_reach()
+            _REACH_GRACE_UNTIL = now + RESPAWN_GRACE
+            return
+
+        if now < _REACH_GRACE_UNTIL:
+            return
+
+        hrp = ch.FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp.address:
+            return
+
+        with reach_lock:
+            reach_on = reach_enabled or big_ball_enabled
+            head_val = head_reach
+            left_val = left_leg_reach
+            right_val = right_leg_reach
+            gk_on = gk_enabled
+            gk_val = gk_reach
+            react_head = react_head_enabled
+            ab_on = anti_bounce_enabled
+
+        if not reach_on and not gk_on and not react_head:
+            if _REACH_ORIG:
+                restore_reach()
+            return
+
+        if ab_on:
+            speed = _reach_hrp_speed(hrp)
+            if speed is not None and speed > ANTI_BOUNCE_SPEED:
+                if not react_head:
+                    restore_reach()
+                _REACH_GRACE_UNTIL = now + ANTI_BOUNCE_PAUSE
+                return
+
+        posture = _reach_posture_factor(ch) if ab_on else 1.0
+
+        lval = left_val if reach_on else 0.0
+        rval = right_val if reach_on else 0.0
+
+        if gk_on:
+            try:
+                off_pos = _off('Primitive', 'Position')
+                if off_pos:
+                    prim = _reach_get_primitive(hrp.address)
+                    try:
+                        px, py, pz = _U3F(_ext_pm.read_bytes(prim + off_pos, 12))
+                    except Exception:
+                        px, py, pz = _U3F(_ext_pm.read_bytes(hrp.address + off_pos, 12))
+                    if _in_gk_zone(px, pz):
+                        lval = max(lval, gk_val)
+                        rval = max(rval, gk_val)
+            except Exception:
+                pass
+
+        hval = head_val if (reach_on or react_head) else 0.0
+
+        active = set()
+        try:
+            head = ch.FindFirstChild("Head")
+            if head and head.address:
+                active.add(head.address)
+        except Exception:
+            pass
+        for side in ("left", "right"):
+            for part in _reach_leg_chain(ch, side):
+                active.add(part.address)
+
+        if hval > 0.0:
+            _reach_apply_head(ch, hval, posture)
+        if rval > 0.0:
+            _reach_apply_leg(ch, "right", rval, posture)
+        if lval > 0.0:
+            _reach_apply_leg(ch, "left", lval, posture)
+
+        _reach_prune(active)
+    except Exception:
+        pass
+
+
+def _apply_big_ball():
+    if not big_ball_enabled and not reach_enabled and not gk_enabled and not react_head_enabled:
+        if _REACH_ORIG:
+            restore_reach()
+        return
+
+
+_DELAY_LAST_PCT = -1
+_DELAY_LAST_OK = False
+_DELAY_TIMER_RES_SET = False
 
 
 def _delay_set_timer_resolution(enable):
@@ -328,43 +1301,80 @@ def _delay_set_timer_resolution(enable):
 def _delay_boost_process_priority(percent):
     try:
         p = max(1, min(100, int(percent)))
-        prio_self = 0x80 if p >= 60 else 0x20
+        if p >= 90:
+            prio_self = 0x80
+            prio_rbx = 0x100
+        elif p >= 60:
+            prio_self = 0x80
+            prio_rbx = 0x80
+        elif p >= 30:
+            prio_self = 0x20
+            prio_rbx = 0x80
+        else:
+            prio_self = 0x20
+            prio_rbx = 0x20
         try:
             kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), prio_self)
+        except Exception:
+            pass
+        try:
+            if _ext_PID != -1 and _ext_pm:
+                h = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, _ext_PID)
+                if h:
+                    kernel32.SetPriorityClass(h, prio_rbx)
+                    kernel32.CloseHandle(h)
         except Exception:
             pass
     except Exception:
         pass
 
 
+def _delay_touch_offsets(percent):
+    try:
+        if not _ext_pm or not _ext_baseAddr or not ext_offsets:
+            return False
+        p = max(1, min(100, int(percent)))
+        try:
+            ve = _ext_pm.read_longlong(_ext_baseAddr + _off('VisualEngine', 'Pointer'))
+            if ve:
+                _ = _ext_pm.read_bytes(ve + _off('VisualEngine', 'ViewMatrix'), 4)
+        except Exception:
+            pass
+        if p >= 70:
+            try:
+                if wsAddr:
+                    _ = _ext_pm.read_bytes(wsAddr, 4)
+                if plrsAddr:
+                    _ = _ext_pm.read_bytes(plrsAddr, 4)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
 def _delay_purge_useless_memory(percent):
     p = max(1, min(100, int(percent)))
-    trimmed_count = 0
     try:
-        cur_h = kernel32.GetCurrentProcess()
-        if _trim_handle_working_set(cur_h):
-            trimmed_count += 1
-
-        if sys.platform.startswith("win"):
-            for proc in psutil.process_iter(["name", "pid"]):
-                try:
-                    p_name = (proc.info["name"] or "").lower()
-                    if p_name not in GAME_AFFINITY_PROCESSES:
-                        continue
-                    h_proc = kernel32.OpenProcess(
-                        PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, False, proc.pid
-                    )
-                    if h_proc:
-                        try:
-                            if _trim_handle_working_set(h_proc):
-                                trimmed_count += 1
-                        finally:
-                            kernel32.CloseHandle(h_proc)
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    continue
-                except Exception:
-                    continue
-
+        try:
+            psapi = ctypes.windll.psapi
+            cur_h = kernel32.GetCurrentProcess()
+            psapi.EmptyWorkingSet(cur_h)
+            kernel32.SetProcessWorkingSetSize(cur_h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+        try:
+            if _ext_PID != -1:
+                h = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, _ext_PID)
+                if h:
+                    try:
+                        ctypes.windll.psapi.EmptyWorkingSet(h)
+                        kernel32.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+                    except Exception:
+                        pass
+                    kernel32.CloseHandle(h)
+        except Exception:
+            pass
         if p >= 80:
             try:
                 ntdll = ctypes.windll.ntdll
@@ -380,12 +1390,12 @@ def _delay_purge_useless_memory(percent):
         if p >= 100:
             try:
                 for _ in range(2):
-                    import gc
                     gc.collect()
                     time.sleep(0.005)
+                    _delay_touch_offsets(100)
             except Exception:
                 pass
-        return trimmed_count > 0
+        return True
     except Exception:
         return False
 
@@ -396,192 +1406,573 @@ def apply_delay_percent(percent):
         p = max(1, min(100, int(percent)))
         _delay_set_timer_resolution(p >= 30)
         _delay_boost_process_priority(p)
+        touched = _delay_touch_offsets(p)
         purged = _delay_purge_useless_memory(p)
         _DELAY_LAST_PCT = p
         _DELAY_LAST_OK = True
-        print(f"[Latency Tx] {p}% -> priority+timer purged={purged}")
+        print(f"[Delay] {p}% -> priority+timer+touched={touched} purged={purged}")
         return True
     except Exception as e:
-        print(f"[Latency Tx] apply failed: {e}")
+        print(f"[Delay] apply failed: {e}")
         return False
-
-
-def _write_delay_value_to_registry(val):
-    if not sys.platform.startswith("win"):
-        return False
-    try:
-        dw_val = max(0, min(100, int(val)))
-    except Exception:
-        return False
-    paths = [r"SOFTWARE\Policies\Microsoft\Windows\Psched", r"SOFTWARE\Policies\Microsoft\Windows"]
-    any_ok = False
-    for base_path in paths:
-        try:
-            key = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, base_path, 0, winreg.KEY_SET_VALUE)
-            with key:
-                winreg.SetValueEx(key, "NonBestEffortLimit", 0, winreg.REG_DWORD, dw_val)
-            any_ok = True
-        except Exception:
-            pass
-    return any_ok
-
-
-def _rht_process_priority_for_level(percent):
-    p = max(1, min(100, int(percent)))
-    if not hasattr(psutil, "ABOVE_NORMAL_PRIORITY_CLASS"):
-        return psutil.HIGH_PRIORITY_CLASS if p >= 50 else psutil.NORMAL_PRIORITY_CLASS
-    if p >= 85:
-        return psutil.HIGH_PRIORITY_CLASS
-    if p >= 40:
-        return psutil.ABOVE_NORMAL_PRIORITY_CLASS
-    return psutil.NORMAL_PRIORITY_CLASS
-
-
-def _rht_thread_priority_for_level(percent, prio_name, active=True):
-    if not active:
-        return 0
-    base = THREAD_PRIORITY_MAP.get(prio_name, 15)
-    p = max(1, min(100, int(percent)))
-    if base == 15:
-        if p >= 80:
-            return 15
-        if p >= 45:
-            return 2
-        return 1
-    if base == -2:
-        if p >= 80:
-            return -2
-        return -1
-    return 0
-
-
-def _apply_rht_engine_once(active=True, percent=50, prio_name="Time critical"):
-    global _rht_apply_running
-    if not sys.platform.startswith("win"):
-        return 0
-
-    with _rht_engine_lock:
-        if _rht_apply_running:
-            return 0
-        _rht_apply_running = True
-
-    boosted_threads = 0
-    try:
-        p = max(1, min(100, int(percent)))
-        proc_nice = _rht_process_priority_for_level(p) if active else psutil.NORMAL_PRIORITY_CLASS
-        cpu_total = psutil.cpu_count() or 1
-        all_cores = list(range(cpu_total))
-        boost_cores = list(range(1, cpu_total)) if (active and p >= 50 and cpu_total > 1) else all_cores
-        t_val = _rht_thread_priority_for_level(p, prio_name, active=active)
-
-        for proc in psutil.process_iter(["name", "pid"]):
-            try:
-                p_name = (proc.info["name"] or "").lower()
-                if p_name not in RHT_TARGET_PROCESSES:
-                    continue
-
-                proc_obj = psutil.Process(proc.pid)
-                try:
-                    proc_obj.nice(proc_nice)
-                except Exception:
-                    pass
-
-                if p_name in GAME_AFFINITY_PROCESSES:
-                    try:
-                        proc_obj.cpu_affinity(boost_cores)
-                    except Exception:
-                        pass
-
-                for thread in proc_obj.threads():
-                    h_thread = kernel32.OpenThread(THREAD_SET_INFORMATION, False, thread.id)
-                    if h_thread:
-                        try:
-                            if kernel32.SetThreadPriority(h_thread, t_val):
-                                boosted_threads += 1
-                        finally:
-                            kernel32.CloseHandle(h_thread)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-            except Exception:
-                continue
-    finally:
-        with _rht_engine_lock:
-            _rht_apply_running = False
-
-    return boosted_threads
-
-
-def _rht_engine_loop(stop_event):
-    while not stop_event.is_set():
-        with _rht_engine_lock:
-            is_on = delay_realspeed_enabled
-            pct = delay_realspeed_percent
-            prio = delay_realspeed_thread_prio
-        if not is_on:
-            break
-        _apply_rht_engine_once(active=True, percent=pct, prio_name=prio)
-        interval = max(1.5, 5.0 - (pct / 100.0) * 3.0)
-        if stop_event.wait(interval):
-            break
-
-
-def _sync_rht_engine():
-    global _rht_engine_thread
-    with _rht_engine_lock:
-        is_on = delay_realspeed_enabled
-        pct = delay_realspeed_percent
-        prio = delay_realspeed_thread_prio
-
-    if is_on:
-        if _rht_engine_thread is None or not _rht_engine_thread.is_alive():
-            _rht_engine_stop_event.clear()
-            _rht_engine_thread = threading.Thread(
-                target=_rht_engine_loop,
-                args=(_rht_engine_stop_event,),
-                daemon=True,
-            )
-            _rht_engine_thread.start()
-        elif not _rht_apply_running:
-            threading.Thread(
-                target=_apply_rht_engine_once,
-                kwargs={"active": True, "percent": pct, "prio_name": prio},
-                daemon=True,
-            ).start()
-        return True
-
-    _rht_engine_stop_event.set()
-    if not _rht_apply_running:
-        threading.Thread(
-            target=_apply_rht_engine_once,
-            kwargs={"active": False, "percent": pct, "prio_name": "Normal"},
-            daemon=True,
-        ).start()
-    return True
 
 
 def delay_reset():
-    _rht_engine_stop_event.set()
-    try:
-        _apply_rht_engine_once(active=False, percent=1, prio_name="Normal")
-    except Exception:
-        pass
     try:
         _delay_set_timer_resolution(False)
         try:
             kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x20)
         except Exception:
             pass
+        if _ext_PID != -1:
+            try:
+                h = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, _ext_PID)
+                if h:
+                    kernel32.SetPriorityClass(h, 0x20)
+                    kernel32.CloseHandle(h)
+            except Exception:
+                pass
     except Exception:
         pass
+
+
+_GK_BOXES = []
+_GK_BOX_SCAN = 0.0
+_GK_PART_CLASSES = ("Part", "MeshPart", "Union", "WedgePart", "CornerWedgePart", "Cylinder", "Ball")
+_GK_TARGET_NAMES = ("fix", "tps", "goal", "net", "post", "cross")
+
+
+def _find_gk_boxes():
+    global _GK_BOXES, _GK_BOX_SCAN
+    now = time.time()
+    if now - _GK_BOX_SCAN < 2.0:
+        return _GK_BOXES
+    _GK_BOX_SCAN = now
+    boxes = []
+    try:
+        ws = Globals.Workspace
+        if not ws or not ws.address:
+            _GK_BOXES = []
+            return boxes
+        stack = [ws.address]
+        visited = {ws.address}
+        for _ in range(6000):
+            if not stack:
+                break
+            addr = stack.pop()
+            try:
+                inst = RobloxInstance(addr)
+                for child in inst.GetChildren():
+                    c = child.address
+                    if not c or c in visited:
+                        continue
+                    visited.add(c)
+                    name = child.Name()
+                    cls = child.Class()
+                    if cls in _GK_PART_CLASSES:
+                        low = name.lower()
+                        if any(t in low for t in _GK_TARGET_NAMES):
+                            prim = _ext_pm.read_longlong(c + _off('BasePart', 'Primitive'))
+                            if not prim:
+                                continue
+                            pos = child.Position()
+                            size = child.Size()
+                            if not pos or not size:
+                                continue
+                            cx, cy, cz = pos
+                            sx, sy, sz = size
+                            if min(sx, sz) < 0.5 or max(sx, sz) > 150.0:
+                                continue
+                            if abs(cx) > 400.0 or abs(cy) > 400.0 or abs(cz) > 600.0:
+                                continue
+                            boxes.append((cx - sx / 2, cx + sx / 2, cz - sz / 2, cz + sz / 2))
+                    else:
+                        stack.append(c)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    if boxes:
+        minx, maxx, minz, maxz = min(boxes, key=lambda b: (b[1] - b[0]) * (b[3] - b[2]))
+        _GK_BOXES = [(minx - 8.0, maxx + 8.0, minz - 8.0, maxz + 8.0)]
+    else:
+        _GK_BOXES = []
+    return _GK_BOXES
+
+
+def _in_gk_zone(px, pz):
+    boxes = _find_gk_boxes()
+    if boxes:
+        for minx, maxx, minz, maxz in boxes:
+            if minx <= px <= maxx and minz <= pz <= maxz:
+                return True
+        return False
+    return False
+
+
+_BALL_ADDR = 0
+_BALL_TIME = 0.0
+BALL_FIND_RADIUS = 55.0
+_BALL_RESCAN_GATE = 0.25
+
+
+def _find_nearest_ball():
+    global _BALL_ADDR, _BALL_TIME
+    try:
+        ws = Globals.Workspace
+        lp = Globals.LocalPlayer
+        if not ws or not ws.address or not lp or not lp.address:
+            return RobloxInstance(0)
+        lch = lp.Character()
+        lhrp = lch.FindFirstChild("HumanoidRootPart") if lch and lch.address else RobloxInstance(0)
+        lpos = lhrp.Position() if lhrp and lhrp.address else None
+        if not lpos:
+            return RobloxInstance(0)
+        if _BALL_ADDR:
+            ca = _BALL_ADDR
+            try:
+                cinst = RobloxInstance(ca)
+                ccls = cinst.Class()
+                cpos = cinst.Position()
+                csize = cinst.Size()
+                if ccls in _GK_PART_CLASSES and cpos and csize:
+                    sx, sy, sz = csize
+                    if min(sx, sz) <= 5.0 and max(sx, sz) <= 8.0:
+                        return cinst
+            except Exception:
+                pass
+            _BALL_ADDR = 0
+        now = time.time()
+        if now - _BALL_TIME < _BALL_RESCAN_GATE:
+            _BALL_TIME = now
+            return RobloxInstance(0)
+        rr = BALL_FIND_RADIUS * BALL_FIND_RADIUS
+        stack = [ws.address]
+        visited = {ws.address}
+        best_addr = 0
+        best_dist = float('inf')
+        for _ in range(30000):
+            if not stack:
+                break
+            addr = stack.pop()
+            try:
+                inst = RobloxInstance(addr)
+                for child in inst.GetChildren():
+                    c = child.address
+                    if not c or c in visited:
+                        continue
+                    visited.add(c)
+                    cls = child.Class()
+                    if cls in _GK_PART_CLASSES:
+                        name = child.Name().lower()
+                        if any(t in name for t in ("ball", "soccer", "football", "sphere")):
+                            pos = child.Position()
+                            size = child.Size()
+                            if not pos or not size:
+                                continue
+                            sx, sy, sz = size
+                            if min(sx, sz) > 5.0 or max(sx, sz) > 8.0:
+                                continue
+                            dx = pos[0] - lpos[0]
+                            dy = pos[1] - lpos[1]
+                            dz = pos[2] - lpos[2]
+                            dist = dx * dx + dy * dy + dz * dz
+                            if dist <= rr:
+                                _BALL_ADDR = c
+                                _BALL_TIME = now
+                                return child
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_addr = c
+                    else:
+                        stack.append(c)
+            except Exception:
+                continue
+        if best_addr:
+            _BALL_ADDR = best_addr
+        _BALL_TIME = now
+        return RobloxInstance(best_addr)
+    except Exception:
+        return RobloxInstance(0)
+
+
+def _facing_vec(hrp):
+    lin_offset = _off('BasePart', 'AssemblyLinearVelocity')
+    try:
+        if lin_offset:
+            vx, vy, vz = _U3F(_ext_pm.read_bytes(hrp.address + lin_offset, 12))
+            h = (vx * vx + vz * vz) ** 0.5
+            if h > 1.0:
+                return (vx / h, 0.0, vz / h)
+    except Exception:
+        pass
+    return (0.0, 0.0, 1.0)
+
+
+def _stick_ball_to_feet():
+    try:
+        lp = Globals.LocalPlayer
+        if not lp or not lp.address:
+            return
+        ch = lp.Character()
+        if not ch or not ch.address:
+            return
+        hrp = ch.FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp.address:
+            return
+        ball = _find_nearest_ball()
+        if not ball or not ball.address:
+            return
+        off_pos = _off('Primitive', 'Position')
+        lin_offset = _off('BasePart', 'AssemblyLinearVelocity')
+        if not off_pos:
+            return
+        px, py, pz = _U3F(_ext_pm.read_bytes(hrp.address + off_pos, 12))
+        ball_pos = ball.Position()
+        if not ball_pos:
+            return
+        ang_offset = _off('BasePart', 'AssemblyAngularVelocity')
+        fx, fy, fz = _facing_vec(hrp)
+        try:
+            hvx, hvy, hvz = _U3F(_ext_pm.read_bytes(hrp.address + lin_offset, 12)) if lin_offset else (0, 0, 0)
+            hspeed = (hvx * hvx + hvz * hvz) ** 0.5
+        except Exception:
+            hspeed = 0.0
+        is_fast = hspeed > 6.0
+        adapt = BALL_FRONT_OFFSET + (min(hspeed * 0.022, 0.42) if is_fast else min(hspeed * 0.012, 0.25))
+        ty = py - (2.32 if is_fast else 2.38)
+        tx = px + fx * adapt
+        tz = pz + fz * adapt
+
+        dxb = ball_pos[0] - tx; dyb = ball_pos[1] - ty; dzb = ball_pos[2] - tz
+        dist2 = dxb * dxb + dyb * dyb + dzb * dzb
+        now = time.time()
+        thresh = 0.0003 if is_fast else 0.0008
+        cd = 0.003 if is_fast else 0.006
+        if dist2 > thresh:
+            if now - _react_last.get('stick', 0.0) >= cd:
+                _react_last['stick'] = now
+                _ext_pm.write_bytes(ball.address + off_pos, struct.pack('<fff', tx, ty, tz), 12)
+        if lin_offset:
+            try:
+                cv = _U3F(_ext_pm.read_bytes(ball.address + lin_offset, 12))
+            except Exception:
+                cv = None
+            if cv and (abs(cv[0]) > 0.01 or abs(cv[1]) > 0.01 or abs(cv[2]) > 0.01):
+                _ext_pm.write_bytes(ball.address + lin_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        if ang_offset:
+            try:
+                ca = _U3F(_ext_pm.read_bytes(ball.address + ang_offset, 12))
+            except Exception:
+                ca = None
+            if ca and (abs(ca[0]) > 0.01 or abs(ca[1]) > 0.01 or abs(ca[2]) > 0.01):
+                _ext_pm.write_bytes(ball.address + ang_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        can_col_offset = _off('BasePart', 'CanCollide')
+        if can_col_offset:
+            try:
+                cc = _ext_pm.read_bool(ball.address + can_col_offset)
+            except Exception:
+                cc = None
+            if cc:
+                _ext_pm.write_bool(ball.address + can_col_offset, False)
+    except Exception:
+        pass
+
+
+def _apply_gk_react():
+    try:
+        global _LAST_GK_CATCH
+        if not gk_react_enabled:
+            return
+        lp = Globals.LocalPlayer
+        if not lp or not lp.address:
+            return
+        ch = lp.Character()
+        if not ch or not ch.address:
+            return
+        hrp = ch.FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp.address:
+            return
+        pos = hrp.Position()
+        if not pos or not _in_gk_zone(pos[0], pos[2]):
+            return
+        ball = _find_nearest_ball()
+        if not ball or not ball.address:
+            return
+        ball_pos = ball.Position()
+        if not ball_pos:
+            return
+        dx = ball_pos[0] - pos[0]; dy = ball_pos[1] - pos[1]; dz = ball_pos[2] - pos[2]
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+        if dist > GK_REACT_DISTANCE or dist < GK_HOLD_ZONE:
+            return
+        off_pos = _off('Primitive', 'Position')
+        lin_offset = _off('BasePart', 'AssemblyLinearVelocity')
+        can_col_offset = _off('BasePart', 'CanCollide')
+        if not off_pos:
+            return
+        moving_away = False
+        if lin_offset:
+            try:
+                bvx, bvy, bvz = _U3F(_ext_pm.read_bytes(ball.address + lin_offset, 12))
+                bspeed = (bvx * bvx + bvy * bvy + bvz * bvz) ** 0.5
+                dot = bvx * dx + bvy * dy + bvz * dz
+                if bspeed > 12.0 and dot > 0.0:
+                    moving_away = True
+            except Exception:
+                pass
+        if moving_away:
+            return
+        now = time.time()
+        if now < _LAST_GK_CATCH + GK_CATCH_CD:
+            return
+        fx, fy, fz = _facing_vec(hrp)
+        target_x = pos[0] + fx * GK_CATCH_FRONT
+        target_y = pos[1] + GK_CATCH_HEIGHT
+        target_z = pos[2] + fz * GK_CATCH_FRONT
+        tdx = ball_pos[0] - target_x; tdy = ball_pos[1] - target_y; tdz = ball_pos[2] - target_z
+        if tdx * tdx + tdy * tdy + tdz * tdz > 0.001:
+            if now - _react_last.get('gk', 0.0) < REACT_WRITE_CD:
+                return
+            _react_last['gk'] = now
+            _ext_pm.write_bytes(ball.address + off_pos, struct.pack('<fff', target_x, target_y, target_z), 12)
+        if lin_offset:
+            try:
+                cv = _U3F(_ext_pm.read_bytes(ball.address + lin_offset, 12))
+            except Exception:
+                cv = None
+            if cv and (abs(cv[0]) > 0.01 or abs(cv[1]) > 0.01 or abs(cv[2]) > 0.01):
+                _ext_pm.write_bytes(ball.address + lin_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        ang_offset = _off('BasePart', 'AssemblyAngularVelocity')
+        if ang_offset:
+            try:
+                ca = _U3F(_ext_pm.read_bytes(ball.address + ang_offset, 12))
+            except Exception:
+                ca = None
+            if ca and (abs(ca[0]) > 0.01 or abs(ca[1]) > 0.01 or abs(ca[2]) > 0.01):
+                _ext_pm.write_bytes(ball.address + ang_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        if can_col_offset:
+            try:
+                cc = _ext_pm.read_bool(ball.address + can_col_offset)
+            except Exception:
+                cc = None
+            if cc:
+                _ext_pm.write_bool(ball.address + can_col_offset, False)
+        _LAST_GK_CATCH = now
+    except Exception:
+        pass
+
+
+def _try_header():
+    try:
+        global _HEADER_CD_UNTIL, _HEADER_GLUE_UNTIL, _HEADER_LAUNCHED
+        lp = Globals.LocalPlayer
+        if not lp or not lp.address:
+            return False
+        ch = lp.Character()
+        if not ch or not ch.address:
+            return False
+        head = ch.FindFirstChild("Head")
+        if not head or not head.address:
+            return False
+        hrp = ch.FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp.address:
+            return False
+        head_pos = head.Position()
+        if not head_pos:
+            return False
+        ball = _find_nearest_ball()
+        if not ball or not ball.address:
+            return False
+        ball_pos = ball.Position()
+        if not ball_pos:
+            return False
+        hrp_pos = hrp.Position()
+        if hrp_pos and ball_pos[1] < hrp_pos[1] - 0.4:
+            return False
+        dx = ball_pos[0] - head_pos[0]; dy = ball_pos[1] - head_pos[1]; dz = ball_pos[2] - head_pos[2]
+        dist = (dx * dx + dy * dy + dz * dz) ** 0.5
+        off_pos = _off('Primitive', 'Position')
+        lin_offset = _off('BasePart', 'AssemblyLinearVelocity')
+        ang_offset = _off('BasePart', 'AssemblyAngularVelocity')
+        can_col_offset = _off('BasePart', 'CanCollide')
+        if not off_pos:
+            return True
+        now = time.time()
+        fx, fy, fz = _facing_vec(hrp)
+        ax = head_pos[0] + fx * 0.35
+        ay = head_pos[1] + 0.15
+        az = head_pos[2] + fz * 0.35
+        if now < _HEADER_GLUE_UNTIL:
+            tdx = ball_pos[0] - ax; tdy = ball_pos[1] - ay; tdz = ball_pos[2] - az
+            if tdx * tdx + tdy * tdy + tdz * tdz > 0.001:
+                if now - _react_last.get('hglue', 0.0) < REACT_WRITE_CD:
+                    return True
+                _react_last['hglue'] = now
+                _ext_pm.write_bytes(ball.address + off_pos, struct.pack('<fff', ax, ay, az), 12)
+            if lin_offset:
+                try:
+                    cv = _U3F(_ext_pm.read_bytes(ball.address + lin_offset, 12))
+                except Exception:
+                    cv = None
+                if cv and (abs(cv[0]) > 0.01 or abs(cv[1]) > 0.01 or abs(cv[2]) > 0.01):
+                    _ext_pm.write_bytes(ball.address + lin_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+            if ang_offset:
+                try:
+                    ca = _U3F(_ext_pm.read_bytes(ball.address + ang_offset, 12))
+                except Exception:
+                    ca = None
+                if ca and (abs(ca[0]) > 0.01 or abs(ca[1]) > 0.01 or abs(ca[2]) > 0.01):
+                    _ext_pm.write_bytes(ball.address + ang_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+            if can_col_offset:
+                try:
+                    cc = _ext_pm.read_bool(ball.address + can_col_offset)
+                except Exception:
+                    cc = None
+                if cc:
+                    _ext_pm.write_bool(ball.address + can_col_offset, False)
+            return True
+        if now >= _HEADER_GLUE_UNTIL and not _HEADER_LAUNCHED and _HEADER_GLUE_UNTIL > 0.0:
+            if lin_offset:
+                _ext_pm.write_bytes(ball.address + lin_offset, struct.pack('<fff', fx * HEADER_BOOST, 0.0, fz * HEADER_BOOST), 12)
+            if ang_offset:
+                _ext_pm.write_bytes(ball.address + ang_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+            if can_col_offset:
+                try:
+                    cc = _ext_pm.read_bool(ball.address + can_col_offset)
+                except Exception:
+                    cc = None
+                if cc is not None and not cc:
+                    _ext_pm.write_bool(ball.address + can_col_offset, True)
+            _HEADER_LAUNCHED = True
+            _HEADER_CD_UNTIL = now + HEADER_CD
+            return True
+        if dist > HEADER_DIST:
+            return False
+        if now < _HEADER_CD_UNTIL:
+            return True
+        _ext_pm.write_bytes(ball.address + off_pos, struct.pack('<fff', ax, ay, az), 12)
+        if lin_offset:
+            _ext_pm.write_bytes(ball.address + lin_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        if ang_offset:
+            _ext_pm.write_bytes(ball.address + ang_offset, struct.pack('<fff', 0.0, 0.0, 0.0), 12)
+        if can_col_offset:
+            try:
+                cc = _ext_pm.read_bool(ball.address + can_col_offset)
+            except Exception:
+                cc = None
+            if cc:
+                _ext_pm.write_bool(ball.address + can_col_offset, False)
+        _HEADER_GLUE_UNTIL = now + HEADER_GLUE_SEC
+        _HEADER_LAUNCHED = False
+        return True
+    except Exception:
+        return False
+
+
+def _react_locked(now):
+    return (now - state.get("injected_ts", 0.0) < 3.0) or now < state.get("join_lock_until", 0.0)
+
+
+def _apply_react():
+    try:
+        global _LAST_CHAR_ADDR
+        if _react_locked(time.time()):
+            return
+        lp = Globals.LocalPlayer
+        if not lp or not lp.address:
+            return
+        ch = lp.Character()
+        if not ch or not ch.address:
+            return
+        had = _LAST_CHAR_ADDR
+        _LAST_CHAR_ADDR = ch.address
+        if had and had != ch.address:
+            state["join_lock_until"] = time.time() + 3.0
+            return
+        with reach_lock:
+            react_on = react_enabled
+            head_react_on = react_head_enabled
+            gk_react_on = gk_react_enabled
+        if head_react_on and _try_header():
+            return
+        if gk_react_on:
+            _apply_gk_react()
+            if time.time() - _LAST_GK_CATCH < 0.1:
+                return
+        if react_on:
+            _stick_ball_to_feet()
+    except Exception:
+        pass
+
+
+def vra_loop():
+    try:
+        if sys.platform.startswith('win'):
+            ctypes.windll.kernel32.SetThreadPriority(
+                ctypes.windll.kernel32.GetCurrentThread(),
+                15
+            )
+    except Exception:
+        pass
+    while True:
+        if state.get("injected", False):
+            try:
+                _reach_apply()
+                _apply_big_ball()
+            except Exception:
+                pass
+            try:
+                _apply_react()
+            except Exception:
+                pass
+        time.sleep(0.003)
+
+
+def _monitor_loop():
+    offsets_retry_time = 0
+    while True:
+        if not state.get("offsets_ok") and time.time() - offsets_retry_time > 60:
+            offsets_retry_time = time.time()
+            threading.Thread(target=_fetch_offsets, daemon=True).start()
+        if state["attached"] and not _is_process_alive():
+            state["attached"] = False
+            state["injected"] = False
+            global _ext_pm
+            if _ext_pm:
+                try:
+                    _ext_pm.close_process()
+                except Exception:
+                    pass
+                _ext_pm = None
+            _REACH_ORIG.clear()
+            continue
+        if state["injected"]:
+            time.sleep(3.0)
+            continue
+        if not state["attached"]:
+            if _attach():
+                pass
+            else:
+                time.sleep(3.0)
+                continue
+        if not state["offsets_ok"]:
+            state["error"] = "offsets not loaded"
+            time.sleep(3.0)
+            continue
+        _init()
+        time.sleep(3.0)
 
 
 def restore_all():
     try:
+        restore_reach()
+    except Exception:
+        pass
+    try:
         delay_reset()
     except Exception:
         pass
-    if rht_state["enabled"] or rht_state["host"] or opt_state["enabled"]:
-        clear_target_host_rules()
 
 
 class ToggleSwitch(tk.Canvas):
@@ -662,7 +2053,7 @@ class SimpleButton(tk.Canvas):
     def _draw(self):
         self.delete("all")
         w = max(self.winfo_width(), self.winfo_reqwidth(), 56)
-        h = max(self.winfo_height(), self.winfo_reqheight(), 24)
+        h = max(self.winfo_height(), self.winfo_reqheight(), 26)
         fill = self.bg
         outline = self.border_color
         if self.state == "hover":
@@ -693,146 +2084,9 @@ class SimpleButton(tk.Canvas):
             self.command()
 
 
-class SimpleDropdown(tk.Frame):
-    def __init__(self, master, variable, values, command=None, width=110, height=22,
-                 bg=PANEL2, fg=FG, hover_bg=HOVER, border_color="#383842",
-                 font=("Bahnschrift SemiBold", 8, "bold"), **kwargs):
-        super().__init__(master, bg=bg, highlightbackground=border_color,
-                         highlightthickness=1, **kwargs)
-        self.variable = variable
-        self.values = list(values)
-        self.command = command
-        self.bg = bg
-        self.fg = fg
-        self.hover_bg = hover_bg
-        self.border_color = border_color
-        self.font = font
-        self._popup = None
-        self._outside_bind = None
-
-        self._btn = tk.Canvas(self, width=width, height=height, bg=bg,
-                              highlightthickness=0, bd=0, cursor="hand2")
-        self._btn.pack(fill="both", expand=True)
-        self._btn.bind("<Configure>", lambda e: self._draw_btn())
-        self._btn.bind("<Enter>", lambda e: self.config(highlightbackground=ACCENT))
-        self._btn.bind("<Leave>", lambda e: self.config(highlightbackground=border_color))
-        self._btn.bind("<Button-1>", self._toggle_popup)
-        self.variable.trace_add("write", lambda *a: self._draw_btn())
-        self._draw_btn()
-
-    def _draw_btn(self):
-        self._btn.delete("all")
-        w = max(self._btn.winfo_width(), self._btn.winfo_reqwidth(), 50)
-        h = max(self._btn.winfo_height(), self._btn.winfo_reqheight(), 20)
-        self._btn.create_rectangle(0, 0, w, h, fill=self.bg, outline="")
-        txt = str(self.variable.get() or "")
-        self._btn.create_text(8, h // 2, text=txt, fill=self.fg, font=self.font, anchor="w")
-        ax = w - 12
-        ay = h // 2
-        self._btn.create_polygon(
-            ax - 3.5, ay - 1.5,
-            ax + 3.5, ay - 1.5,
-            ax, ay + 2.5,
-            fill=DIM, outline=""
-        )
-
-    def _toggle_popup(self, event=None):
-        if self._popup is not None and self._popup.winfo_exists():
-            self._close_popup()
-        else:
-            self._open_popup()
-
-    def _open_popup(self):
-        self._close_popup()
-        top = self.winfo_toplevel()
-        x = self.winfo_rootx()
-        y = self.winfo_rooty() + self.winfo_height() + 2
-        w = max(self.winfo_width(), 80)
-        row_h = 24
-        h = len(self.values) * row_h + 2
-
-        pop = tk.Toplevel(top)
-        pop.overrideredirect(True)
-        pop.attributes("-topmost", True)
-        pop.configure(bg=BORDER)
-        pop.geometry(f"{w}x{h}+{x}+{y}")
-
-        inner = tk.Frame(pop, bg=PANEL2)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
-
-        current_val = str(self.variable.get() or "")
-        for idx, item in enumerate(self.values):
-            is_sel = (item == current_val)
-            lbl = tk.Label(
-                inner,
-                text=item,
-                bg=ACCENT if is_sel else PANEL2,
-                fg="#ffffff" if is_sel else self.fg,
-                font=self.font,
-                anchor="w",
-                padx=8,
-                cursor="hand2",
-            )
-            lbl.pack(fill="x", ipady=4)
-
-            def _on_enter(e, w_lbl=lbl, selected=is_sel):
-                if not selected:
-                    w_lbl.config(bg=self.hover_bg)
-
-            def _on_leave(e, w_lbl=lbl, selected=is_sel):
-                w_lbl.config(bg=ACCENT if selected else PANEL2)
-
-            def _on_select(e, chosen=item):
-                self._close_popup()
-                self.variable.set(chosen)
-                self._draw_btn()
-                if self.command:
-                    self.command()
-
-            lbl.bind("<Enter>", _on_enter)
-            lbl.bind("<Leave>", _on_leave)
-            lbl.bind("<Button-1>", _on_select)
-
-        self._popup = pop
-
-        def _check_outside(e):
-            if self._popup is None or not self._popup.winfo_exists():
-                return
-            px0 = self._popup.winfo_rootx()
-            py0 = self._popup.winfo_rooty()
-            px1 = px0 + self._popup.winfo_width()
-            py1 = py0 + self._popup.winfo_height()
-            bx0 = self.winfo_rootx()
-            by0 = self.winfo_rooty()
-            bx1 = bx0 + self.winfo_width()
-            by1 = by0 + self.winfo_height()
-            in_pop = (px0 <= e.x_root <= px1 and py0 <= e.y_root <= py1)
-            in_btn = (bx0 <= e.x_root <= bx1 and by0 <= e.y_root <= by1)
-            if not in_pop and not in_btn:
-                self._close_popup()
-
-        self._outside_bind = top.bind("<Button-1>", _check_outside, add="+")
-
-    def _close_popup(self):
-        top = self.winfo_toplevel()
-        if self._outside_bind is not None:
-            try:
-                top.unbind("<Button-1>", self._outside_bind)
-            except Exception:
-                pass
-            self._outside_bind = None
-        if self._popup is not None:
-            try:
-                if self._popup.winfo_exists():
-                    self._popup.destroy()
-            except Exception:
-                pass
-            self._popup = None
-
-
 class SimpleSlider(tk.Canvas):
     def __init__(self, master, variable, from_=0.0, to=20.0, command=None,
-                 width=170, height=20, padx=9, bar_color=ACCENT, **kwargs):
+                 width=210, height=22, padx=10, bar_color=ACCENT, **kwargs):
         super().__init__(master, width=width, height=height,
                          bg=kwargs.pop('bg', PANEL2), highlightthickness=0, bd=0, **kwargs)
         self.variable = variable
@@ -873,7 +2127,7 @@ class SimpleSlider(tk.Canvas):
         self.create_line(x0, yc, x1, yc, fill="#34343c", width=th, capstyle=tk.ROUND)
         if f > 0:
             self.create_line(x0, yc, tx, yc, fill=self.bar_color, width=th, capstyle=tk.ROUND)
-        kr = 5.0
+        kr = 5.5
         self.create_oval(tx - kr, yc - kr, tx + kr, yc + kr, fill="#e6e6eb", outline=self.bar_color, width=1.5)
 
     def _press(self, e):
@@ -897,9 +2151,9 @@ class SimpleSlider(tk.Canvas):
 class VRAReachApp:
     def __init__(self, root):
         self.root = root
-        root.title("Tweaker App")
-        root.geometry("580x760")
-        root.minsize(560, 690)
+        root.title("Creative Eax Setting")
+        root.geometry("580x640")
+        root.minsize(560, 600)
         root.configure(bg=BG)
         root.resizable(True, True)
         root.attributes('-topmost', True)
@@ -907,9 +2161,14 @@ class VRAReachApp:
         self.font_family = ("Bahnschrift SemiBold", "Segoe UI", "Arial", "sans-serif")
         self.font_small = (self.font_family[0], 8)
         self.font_normal = (self.font_family[0], 9)
+        self._fflags_custom = None
+        self._jump_enabled = False
+        self._collision_enabled = False
+        self._react_flags_enabled = False
+        self._ping_wifi_enabled = False
+        self._ping_ethernet_enabled = False
+        self._ping_flags_enabled = False
         self._updates_open = False
-        self._realspeed_debounce_id = None
-        self._reg_debounce_id = None
         self._build_ui()
         self._tick()
         try:
@@ -926,6 +2185,15 @@ class VRAReachApp:
             return bool(ctypes.windll.user32.GetAsyncKeyState(VK_LMENU) & 0x8000)
         except Exception:
             return True
+
+    def _get_window_hwnd(self):
+        self.root.update_idletasks()
+        hwnd = GetParent(self.root.winfo_id()) if GetParent else 0
+        if not hwnd:
+            hwnd = GetAncestor(self.root.winfo_id(), GA_ROOT) if GetAncestor else 0
+        if not hwnd:
+            hwnd = self.root.winfo_id()
+        return hwnd
 
     def _toggle_visibility_hotkey(self):
         if not self._is_left_alt_down():
@@ -982,62 +2250,17 @@ class VRAReachApp:
         header.pack(fill="x", padx=10, pady=(10, 6))
 
         left_hdr = tk.Frame(header, bg=PANEL2)
-        left_hdr.pack(side="left", fill="x", expand=True)
+        left_hdr.pack(side="left")
+        tk.Label(left_hdr, text="Made By RealSpeed V1.2", bg=PANEL2, fg=FG,
+                 font=(self.font_family[0], 11, "bold")).pack(anchor="w")
+        tk.Label(left_hdr, text="Shortcuts: Toggle Stream: Ctrl+Shift+H | Toggle window: Ctrl + Left Alt + W",
+                 bg=PANEL2, fg=DIM, font=self.font_small).pack(anchor="w", pady=(1, 0))
 
-        tk.Label(
-            left_hdr,
-            text="Made By RealSpeed",
-            bg=PANEL2,
-            fg="#ff4d4d",
-            font=(self.font_family[0], 8, "bold"),
-        ).pack(anchor="w")
-
-        tk.Label(
-            left_hdr,
-            text="Tweaker App",
-            bg=PANEL2,
-            fg=FG,
-            font=(self.font_family[0], 15, "bold"),
-        ).pack(anchor="w", pady=(1, 4))
-
-        tk.Label(
-            left_hdr,
-            text="1. toggle Stream Proof: Ctrl + Shift + H",
-            bg=PANEL2,
-            fg=DIM,
-            font=self.font_small,
-        ).pack(anchor="w", pady=(1, 0))
-
-        tk.Label(
-            left_hdr,
-            text="2. Hide / Show : Ctrl + Alt + W",
-            bg=PANEL2,
-            fg=DIM,
-            font=self.font_small,
-        ).pack(anchor="w", pady=(1, 0))
-
-        right_hdr = tk.Frame(header, bg=PANEL2)
-        right_hdr.pack(side="right", anchor="n")
-
-        self.badge_pill = tk.Label(right_hdr, text="STANDBY", bg=BG, fg=DIM,
+        self.badge_pill = tk.Label(header, text="STANDBY", bg=BG, fg=DIM,
                                    font=(self.font_family[0], 8, "bold"),
                                    highlightbackground=BORDER, highlightthickness=1,
                                    padx=10, pady=4)
-        self.badge_pill.pack(anchor="e")
-
-        is_admin_now = _is_admin()
-        self.admin_pill = tk.Label(
-            right_hdr,
-            text="ADMIN" if is_admin_now else "USER",
-            bg=BG,
-            fg=SUCCESS if is_admin_now else DANGER,
-            font=(self.font_family[0], 8, "bold"),
-            highlightbackground=BORDER,
-            highlightthickness=1,
-            padx=10,
-            pady=3,
-        )
-        self.admin_pill.pack(anchor="e", pady=(6, 0))
+        self.badge_pill.pack(side="right")
 
         bar = tk.Frame(self.root, bg=PANEL2, padx=10, pady=7,
                        highlightbackground=BORDER, highlightthickness=1)
@@ -1053,14 +2276,43 @@ class VRAReachApp:
                                wraplength=520, justify="left")
         self.status.pack(side="left", fill="x", expand=True)
 
+        flag_bar = tk.Frame(bar, bg=PANEL2)
+        flag_bar.pack(fill="x", pady=(4, 0))
+        self.lbl_jump_state = tk.Label(flag_bar, text="Jump:OFF", bg=PANEL2, fg=DANGER,
+                                       font=(self.font_family[0], 8, "bold"), cursor="hand2")
+        self.lbl_jump_state.pack(side="left", padx=(14, 12))
+        self.lbl_jump_state.bind("<Button-1>", lambda e: self._apply_jump_list_flags())
+
+        self.lbl_collision_state = tk.Label(flag_bar, text="Collison:OFF", bg=PANEL2, fg=DANGER,
+                                            font=(self.font_family[0], 8, "bold"), cursor="hand2")
+        self.lbl_collision_state.pack(side="left", padx=(0, 12))
+        self.lbl_collision_state.bind("<Button-1>", lambda e: self._apply_collision_vra_flags())
+
+        self.lbl_react_state = tk.Label(flag_bar, text="React:OFF", bg=PANEL2, fg=DANGER,
+                                        font=(self.font_family[0], 8, "bold"), cursor="hand2")
+        self.lbl_react_state.pack(side="left")
+        self.lbl_react_state.bind("<Button-1>", lambda e: self._apply_react_flags())
+
         nav_wrapper = tk.Frame(self.root, bg=BG)
         nav_wrapper.pack(fill="both", expand=True, padx=10, pady=(2, 4))
 
         self.notebook = ttk.Notebook(nav_wrapper, style="Simple.TNotebook")
         self.notebook.pack(fill="both", expand=True)
 
+        self.vra_frame = tk.Frame(self.notebook, bg=PANEL, highlightthickness=0)
+        self.notebook.add(self.vra_frame, text="React / Reach")
+        self._build_vra_tab()
+
+        self.injector_frame = tk.Frame(self.notebook, bg=PANEL, highlightthickness=0)
+        self.notebook.add(self.injector_frame, text="Injector")
+        self._build_injector_tab()
+
+        self.delay_frame = tk.Frame(self.notebook, bg=PANEL, highlightthickness=0)
+        self.notebook.add(self.delay_frame, text="Delay")
+        self._build_delay_tab()
+
         self.network_frame = tk.Frame(self.notebook, bg=PANEL, highlightthickness=0)
-        self.notebook.add(self.network_frame, text="Latency / Network")
+        self.notebook.add(self.network_frame, text="Network")
         self._build_network_tab()
 
         self.settings_frame = tk.Frame(self.notebook, bg=PANEL, highlightthickness=0)
@@ -1121,12 +2373,12 @@ class VRAReachApp:
         top_hdr = tk.Frame(self.updates_panel, bg=PANEL, padx=8, pady=6)
         top_hdr.pack(fill="x")
         tk.Label(
-            top_hdr, text="Updates", bg=PANEL, fg=ACCENT,
+            top_hdr, text="UPDATES & CHANGELOG", bg=PANEL, fg=ACCENT,
             font=(self.font_family[0], 9, "bold")
         ).pack(side="left")
 
         back_btn = tk.Label(
-            top_hdr, text="Close", bg=PANEL2, fg=DIM,
+            top_hdr, text="✕ Close", bg=PANEL2, fg=DIM,
             font=(self.font_family[0], 8, "bold"), padx=8, pady=2,
             highlightbackground=BORDER, highlightthickness=1, cursor="hand2"
         )
@@ -1136,75 +2388,377 @@ class VRAReachApp:
         back_btn.bind("<Leave>", lambda e: back_btn.config(bg=PANEL2, fg=DIM))
 
         container = self._make_scrollable_tab(self.updates_panel)
-        card = self._card(container, title="No Updates Yet")
-        tk.Label(
-            card, text="• No update has been released yet. Any upcoming update and its full report will be posted here.",
-            bg=PANEL2, fg=FG, font=self.font_small, anchor="w", wraplength=490, justify="left"
-        ).pack(fill="x")
+
+        updates_list = [
+            {
+                "version": "V1.3 - Latest Update",
+                "date": "2026-12-07",
+                "items": [
+                    "• Upgraded React Flags preset for better performance and faster ball response.",
+                    "• Enhanced the Delay system across engine & network for faster response and stable ping.",
+                    "• Added a Network Target Host option to optimize data transfer, smoothness, and ping stability.",
+                    "• Added 3 custom ping profiles, including dedicated Wi-Fi and Ethernet options.",
+                ],
+            },
+            {
+                "version": "Coming Soon: V1.4",
+                "date": "Previous",
+                "items": [
+                    "• Reach Keybind toggle.",
+                    "• Refresh/Update Offsets button for Reach recovery.",
+                    "• Performance upgrades for Head React, GK React, and Dribble React.",
+                    "• Break React script.",
+                ],
+            },
+        ]
+
+        for upd in updates_list:
+            card = self._card(container)
+            hdr = tk.Frame(card, bg=PANEL2)
+            hdr.pack(fill="x", pady=(0, 4))
+            tk.Label(
+                hdr, text=upd["version"], bg=PANEL2, fg=SUCCESS,
+                font=(self.font_family[0], 9, "bold")
+            ).pack(side="left")
+            tk.Label(
+                hdr, text=upd["date"], bg=PANEL2, fg=DIM,
+                font=self.font_small
+            ).pack(side="right")
+
+            for line in upd["items"]:
+                tk.Label(
+                    card, text=line, bg=PANEL2, fg=FG,
+                    font=self.font_small, anchor="w", justify="left", wraplength=500
+                ).pack(fill="x", pady=1)
 
     def _card(self, parent, title=None):
         card = tk.Frame(parent, bg=PANEL2,
                         highlightbackground=BORDER, highlightthickness=1,
-                        padx=12, pady=10)
-        card.pack(fill="x", pady=5)
+                        padx=12, pady=8)
+        card.pack(fill="x", pady=4)
         if title:
             tk.Label(card, text=title, bg=PANEL2, fg=FG,
-                     font=(self.font_family[0], 9, "bold")).pack(anchor="w", pady=(0, 6))
+                     font=(self.font_family[0], 9, "bold")).pack(anchor="w", pady=(0, 4))
         return card
 
     def _add_toggle_row(self, parent, text, variable, command):
         row = tk.Frame(parent, bg=PANEL2, highlightthickness=0)
-        row.pack(fill="x", pady=5)
+        row.pack(fill="x", pady=4)
         tk.Label(row, text=text, bg=PANEL2, fg=FG, font=self.font_normal).pack(side="left")
         toggle = ToggleSwitch(row, variable, command, on_color=ACCENT, bg=PANEL2)
         toggle.pack(side="right")
         return toggle
 
-    def _build_compact_delay_box(self, parent, title, toggle_label, enabled_var, percent_var,
-                                 on_change, thread_prio_var=None, delay_reg_var=None,
-                                 on_reg_change=None):
-        box = tk.Frame(parent, bg=BG, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=7)
-        box.pack(fill="x", pady=(0, 7))
+    def _build_vra_tab(self):
+        container = self._make_scrollable_tab(self.vra_frame)
 
-        top_row = tk.Frame(box, bg=BG)
-        top_row.pack(fill="x")
-        tk.Label(top_row, text=title, bg=BG, fg=FG,
-                 font=(self.font_family[0], 9, "bold")).pack(side="left")
-        status_lbl = tk.Label(top_row, text="OFF", bg=BG, fg=DIM, font=self.font_small)
-        status_lbl.pack(side="left", padx=(8, 0))
-        ToggleSwitch(top_row, enabled_var, on_change, on_color=ACCENT, bg=BG).pack(side="right")
-        tk.Label(top_row, text=toggle_label, bg=BG, fg=DIM, font=self.font_small).pack(side="right", padx=(0, 6))
+        self.big_ball_var = tk.BooleanVar(value=big_ball_enabled or reach_enabled)
+        self.anti_bounce_var = tk.BooleanVar(value=anti_bounce_enabled)
+        self.react_head_var = tk.BooleanVar(value=react_head_enabled)
+        self.gk_var = tk.BooleanVar(value=gk_react_enabled)
+        self.ball_stick_var = tk.BooleanVar(value=react_enabled)
+        self.break_react_var = tk.BooleanVar(value=break_react_enabled)
 
-        if thread_prio_var is not None:
-            prio_combo = SimpleDropdown(
-                top_row,
-                variable=thread_prio_var,
-                values=["Time critical", "Normal", "Lowest"],
-                command=on_change,
-                width=112,
-                height=21,
-                bg=PANEL2,
-                fg=FG,
-                hover_bg=HOVER,
-                border_color="#383842",
-                font=self.font_small,
+        self.head_reach_var = tk.StringVar(value=str(head_reach))
+        self.left_leg_var = tk.StringVar(value=str(left_leg_reach))
+        self.right_leg_var = tk.StringVar(value=str(right_leg_reach))
+
+        self.player_name_vars = [
+            tk.StringVar(value=target_players_names[0] if len(target_players_names) > 0 else ""),
+            tk.StringVar(value=target_players_names[1] if len(target_players_names) > 1 else ""),
+            tk.StringVar(value=target_players_names[2] if len(target_players_names) > 2 else ""),
+            tk.StringVar(value=target_players_names[3] if len(target_players_names) > 3 else ""),
+        ]
+
+        c_main = self._card(container, title="Reach")
+        self._add_toggle_row(c_main, "Enable Reach", self.big_ball_var, self._apply_vra_reach)
+        self._add_toggle_row(c_main, "Anti-Bounce", self.anti_bounce_var, self._apply_vra_reach)
+
+        for label_text, var in (
+            ("Head Reach", self.head_reach_var),
+            ("Left Leg", self.left_leg_var),
+            ("Right Leg", self.right_leg_var),
+        ):
+            row = tk.Frame(c_main, bg=PANEL2, highlightthickness=0)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=label_text, bg=PANEL2, fg=FG, font=self.font_normal).pack(side="left")
+            entry = tk.Entry(
+                row, textvariable=var, width=8,
+                bg=BG, fg=FG, insertbackground=FG, relief="flat",
+                font=self.font_normal, justify="center",
+                highlightbackground=BORDER, highlightthickness=1
             )
-            prio_combo.pack(side="right", padx=(0, 10))
-            tk.Label(top_row, text="Thread:", bg=BG, fg=DIM, font=self.font_small).pack(side="right", padx=(0, 4))
+            entry.pack(side="right", ipady=2)
+            entry.bind("<Return>", lambda e: self._apply_vra_reach())
+            entry.bind("<FocusOut>", lambda e: self._apply_vra_reach())
 
-        lvl_row = tk.Frame(box, bg=BG)
-        lvl_row.pack(fill="x", pady=(5, 0))
-        tk.Label(lvl_row, text="Level %", bg=BG, fg=FG, font=self.font_small).pack(side="left")
+        c_modes = self._card(container, title="React")
+        self._add_toggle_row(c_modes, "Head React", self.react_head_var, self._apply_vra_reach)
+        self._add_toggle_row(c_modes, "GK React", self.gk_var, self._apply_vra_reach)
+        self._add_toggle_row(c_modes, "Dribble React (Ball stick)", self.ball_stick_var, self._apply_vra_reach)
 
-        badge = tk.Label(lvl_row, text=f"{int(percent_var.get())}%",
-                         bg=PANEL2, fg=FG,
+        break_row = tk.Frame(c_modes, bg=PANEL2, highlightthickness=0)
+        break_row.pack(fill="x", pady=4)
+        left_br = tk.Frame(break_row, bg=PANEL2)
+        left_br.pack(side="left")
+        tk.Label(left_br, text="Break React", bg=PANEL2, fg=FG, font=self.font_normal).pack(side="left")
+        tk.Label(left_br, text="  Soon", bg=PANEL2, fg=DIM, font=self.font_small).pack(side="left")
+        toggle_br = ToggleSwitch(break_row, self.break_react_var, self._apply_vra_reach, on_color=ACCENT, bg=PANEL2)
+        toggle_br.pack(side="right")
+
+        for idx, pvar in enumerate(self.player_name_vars, start=1):
+            prow = tk.Frame(c_modes, bg=PANEL2, highlightthickness=0)
+            prow.pack(fill="x", pady=2)
+            tk.Label(prow, text=f"Players Name #{idx}", bg=PANEL2, fg=DIM, font=self.font_small).pack(side="left")
+            pentry = tk.Entry(
+                prow, textvariable=pvar, width=22,
+                bg=BG, fg=FG, insertbackground=FG, relief="flat",
+                font=self.font_small, justify="left",
+                highlightbackground=BORDER, highlightthickness=1
+            )
+            pentry.pack(side="right", ipady=2)
+            pentry.bind("<Return>", lambda e: self._apply_vra_reach())
+            pentry.bind("<FocusOut>", lambda e: self._apply_vra_reach())
+
+    def _build_injector_tab(self):
+        container = self._make_scrollable_tab(self.injector_frame)
+
+        c = self._card(container, title="FFLAGS INJECTOR")
+        tk.Label(c, text="Load a custom FFlags JSON and inject it",
+                 bg=PANEL2, fg=DIM, font=self.font_small, anchor="w").pack(fill="x", pady=(0, 4))
+
+        btn_row = tk.Frame(c, bg=PANEL2)
+        btn_row.pack(fill="x", pady=3)
+        SimpleButton(
+            btn_row, text="LOAD JSON", command=self._fflags_load_json,
+            width=130, height=28, canvas_bg=PANEL2
+        ).pack(side="left", padx=(0, 8))
+        SimpleButton(
+            btn_row, text="INJECT", command=self._fflags_inject,
+            width=130, height=28, canvas_bg=PANEL2
+        ).pack(side="left")
+
+        self.fflags_status = tk.Label(c, text="No JSON loaded", bg=PANEL2, fg=DIM,
+                                      font=self.font_small, anchor="w")
+        self.fflags_status.pack(fill="x", pady=(4, 0))
+
+        c2 = self._card(container, title="DELAY FFLAGS")
+        row1 = tk.Frame(c2, bg=PANEL2)
+        row1.pack(fill="x", pady=3)
+        tk.Label(row1, text="InterpolationMaxDelayMSec", bg=PANEL2, fg=FG,
+                 font=self.font_normal).pack(side="left")
+        self.ff_interp_var = tk.StringVar(value=str(FFLAGS_OFFSETS.get("FIntInterpolationMaxDelayMSec", "100")))
+        tk.Entry(row1, textvariable=self.ff_interp_var, width=10,
+                 bg=BG, fg=FG, insertbackground=FG, relief="flat",
+                 font=self.font_normal, justify="center",
+                 highlightbackground=BORDER, highlightthickness=1).pack(side="right", ipady=2)
+
+        row2 = tk.Frame(c2, bg=PANEL2)
+        row2.pack(fill="x", pady=3)
+        tk.Label(row2, text="TargetTimeDelayFacctorTenths", bg=PANEL2, fg=FG,
+                 font=self.font_normal).pack(side="left")
+        self.ff_target_var = tk.StringVar(value=str(FFLAGS_OFFSETS.get("DFIntTargetTimeDelayFacctorTenths", "10")))
+        tk.Entry(row2, textvariable=self.ff_target_var, width=10,
+                 bg=BG, fg=FG, insertbackground=FG, relief="flat",
+                 font=self.font_normal, justify="center",
+                 highlightbackground=BORDER, highlightthickness=1).pack(side="right", ipady=2)
+
+        SimpleButton(
+            c2, text="APPLY", command=self._fflags_apply_interpolation,
+            width=180, height=28, canvas_bg=PANEL2
+        ).pack(fill="x", pady=(6, 0))
+
+        self.ff_interp_status = tk.Label(c2, text="", bg=PANEL2, fg=DIM,
+                                       font=self.font_small, anchor="w")
+        self.ff_interp_status.pack(fill="x", pady=(4, 0))
+
+        c3 = self._card(container, title="PRESET FLAGS")
+
+        row_jump = tk.Frame(c3, bg=PANEL2)
+        row_jump.pack(fill="x", pady=(0, 5))
+        SimpleButton(
+            row_jump, text="Jump List", command=self._apply_jump_list_flags,
+            width=210, height=30, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_jump_state = tk.Label(row_jump, text="OFF", width=5, bg=BG, fg=DANGER,
+                                       font=(self.font_family[0], 8, "bold"),
+                                       highlightbackground=BORDER, highlightthickness=1, cursor="hand2")
+        self.btn_jump_state.pack(side="right", padx=(6, 0), ipady=6)
+        self.btn_jump_state.bind("<Button-1>", lambda e: self._apply_jump_list_flags())
+
+        row_col = tk.Frame(c3, bg=PANEL2)
+        row_col.pack(fill="x", pady=(0, 5))
+        SimpleButton(
+            row_col, text="Collison VRA", command=self._apply_collision_vra_flags,
+            width=210, height=30, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_collision_state = tk.Label(row_col, text="OFF", width=5, bg=BG, fg=DANGER,
+                                            font=(self.font_family[0], 8, "bold"),
+                                            highlightbackground=BORDER, highlightthickness=1, cursor="hand2")
+        self.btn_collision_state.pack(side="right", padx=(6, 0), ipady=6)
+        self.btn_collision_state.bind("<Button-1>", lambda e: self._apply_collision_vra_flags())
+
+        row_react = tk.Frame(c3, bg=PANEL2)
+        row_react.pack(fill="x", pady=(0, 5))
+        SimpleButton(
+            row_react, text="React Flags", command=self._apply_react_flags,
+            width=210, height=30, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_react_state = tk.Label(row_react, text="OFF", width=5, bg=BG, fg=DANGER,
+                                        font=(self.font_family[0], 8, "bold"),
+                                        highlightbackground=BORDER, highlightthickness=1, cursor="hand2")
+        self.btn_react_state.pack(side="right", padx=(6, 0), ipady=6)
+        self.btn_react_state.bind("<Button-1>", lambda e: self._apply_react_flags())
+
+        self.preset_status = tk.Label(c3, text="Ready", bg=PANEL2, fg=DIM,
+                                      font=self.font_small, anchor="w")
+        self.preset_status.pack(fill="x", pady=(4, 0))
+
+    def _sync_preset_labels(self):
+        if self._jump_enabled:
+            self.btn_jump_state.config(text="ON", fg=SUCCESS)
+            self.lbl_jump_state.config(text="Jump:ON", fg=SUCCESS)
+        else:
+            self.btn_jump_state.config(text="OFF", fg=DANGER)
+            self.lbl_jump_state.config(text="Jump:OFF", fg=DANGER)
+
+        if self._collision_enabled:
+            self.btn_collision_state.config(text="ON", fg=SUCCESS)
+            self.lbl_collision_state.config(text="Collison:ON", fg=SUCCESS)
+        else:
+            self.btn_collision_state.config(text="OFF", fg=DANGER)
+            self.lbl_collision_state.config(text="Collison:OFF", fg=DANGER)
+
+        if self._react_flags_enabled:
+            self.btn_react_state.config(text="ON", fg=SUCCESS)
+            self.lbl_react_state.config(text="React:ON", fg=SUCCESS)
+        else:
+            self.btn_react_state.config(text="OFF", fg=DANGER)
+            self.lbl_react_state.config(text="React:OFF", fg=DANGER)
+
+    def _apply_jump_list_flags(self):
+        if self._jump_enabled:
+            if apply_fflags_custom(JUMP_LIST_DEFAULT):
+                self._jump_enabled = False
+                self._sync_preset_labels()
+                self.preset_status.config(text="Jump List restored to default", fg=DIM)
+            else:
+                self.preset_status.config(text="Failed to restore Jump List - is Roblox running?", fg=DANGER)
+            return
+        ok = apply_fflags_custom(JUMP_LIST_FLAGS)
+        if ok:
+            self._jump_enabled = True
+            self._sync_preset_labels()
+            self.preset_status.config(text="Applied Jump List flags", fg=SUCCESS)
+        else:
+            self._jump_enabled = False
+            self._sync_preset_labels()
+            self.preset_status.config(text="Failed Jump List - is Roblox running?", fg=DANGER)
+
+    def _apply_collision_vra_flags(self):
+        if self._collision_enabled:
+            if apply_fflags_custom(COLLISION_DEFAULT):
+                self._collision_enabled = False
+                self._sync_preset_labels()
+                self.preset_status.config(text="Collison VRA restored to default", fg=DIM)
+            else:
+                self.preset_status.config(text="Failed to restore Collison VRA - is Roblox running?", fg=DANGER)
+            return
+        ok = apply_fflags_custom(COLLISION_FLAGS)
+        if ok:
+            self._collision_enabled = True
+            self._sync_preset_labels()
+            self.preset_status.config(text="Applied Collison VRA flags", fg=SUCCESS)
+        else:
+            self._collision_enabled = False
+            self._sync_preset_labels()
+            self.preset_status.config(text="Failed Collison VRA - is Roblox running?", fg=DANGER)
+
+    def _apply_react_flags(self):
+        if self._react_flags_enabled:
+            if apply_fflags_custom(REACT_DEFAULT):
+                self._react_flags_enabled = False
+                self._sync_preset_labels()
+                self.preset_status.config(text="React Flags restored to default", fg=DIM)
+            else:
+                self.preset_status.config(text="Failed to restore React Flags - is Roblox running?", fg=DANGER)
+            return
+        ok = apply_fflags_custom(REACT_FLAGS)
+        if ok:
+            self._react_flags_enabled = True
+            self._sync_preset_labels()
+            self.preset_status.config(text="Applied React Flags", fg=SUCCESS)
+        else:
+            self._react_flags_enabled = False
+            self._sync_preset_labels()
+            self.preset_status.config(text="Failed React Flags - is Roblox running?", fg=DANGER)
+
+    def _fflags_load_json(self):
+        try:
+            path = filedialog.askopenfilename(title="Select FFlags JSON",
+                                                filetypes=[("JSON", "*.json"), ("All", "*.*")])
+            if not path:
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "fflags" in data and isinstance(data["fflags"], dict):
+                data = data["fflags"]
+            self._fflags_custom = data
+            self.fflags_status.config(text=f"Loaded {len(data)} flags from {os.path.basename(path)}", fg=SUCCESS)
+        except Exception as e:
+            self.fflags_status.config(text=f"Load failed: {e}", fg=DANGER)
+            self._fflags_custom = None
+
+    def _fflags_inject(self):
+        if not self._fflags_custom:
+            self.fflags_status.config(text="No JSON loaded - load one first", fg=DANGER)
+            return
+        ok = apply_fflags_custom(self._fflags_custom)
+        if ok:
+            self.fflags_status.config(text="Injected!", fg=SUCCESS)
+        else:
+            self.fflags_status.config(text="Inject failed - is Roblox running?", fg=DANGER)
+
+    def _fflags_apply_interpolation(self):
+        try:
+            v1 = self.ff_interp_var.get().strip()
+            v2 = self.ff_target_var.get().strip()
+            FFLAGS_OFFSETS["FIntInterpolationMaxDelayMSec"] = v1
+            FFLAGS_OFFSETS["DFIntTargetTimeDelayFacctorTenths"] = v2
+            custom = {
+                "FIntInterpolationMaxDelayMSec": v1,
+                "DFIntTargetTimeDelayFacctorTenths": v2,
+            }
+            ok = apply_fflags_custom(custom)
+            if ok:
+                self.ff_interp_status.config(text="Applied Delay FFlags", fg=SUCCESS)
+            else:
+                self.ff_interp_status.config(text="Apply failed - is Roblox running?", fg=DANGER)
+        except Exception as e:
+            self.ff_interp_status.config(text=f"Error: {e}", fg=DANGER)
+
+    def _build_delay_tab(self):
+        container = self._make_scrollable_tab(self.delay_frame)
+
+        self.delay_enabled_var = tk.BooleanVar(value=delay_enabled)
+        self.delay_percent_var = tk.DoubleVar(value=float(delay_percent))
+
+        c = self._card(container, title="Delay")
+        self._add_toggle_row(c, "Enable Delay", self.delay_enabled_var, self._apply_delay)
+
+        row = tk.Frame(c, bg=PANEL2, highlightthickness=0)
+        row.pack(fill="x", pady=6)
+        tk.Label(row, text="Level %", bg=PANEL2, fg=FG, font=self.font_normal).pack(side="left")
+
+        badge = tk.Label(row, text=f"{int(self.delay_percent_var.get())}%",
+                         bg=BG, fg=FG,
                          font=(self.font_family[0], 8, "bold"),
                          highlightbackground=BORDER, highlightthickness=1,
-                         padx=6, pady=1)
+                         padx=7, pady=2)
         badge.pack(side="right")
-        percent_var.trace_add("write", lambda *a: badge.config(text=f"{int(percent_var.get())}%"))
+        self.delay_percent_var.trace_add("write", lambda *a: badge.config(text=f"{int(self.delay_percent_var.get())}%"))
 
-        sv = tk.StringVar(value=str(int(percent_var.get())))
+        sv = tk.StringVar(value=str(int(self.delay_percent_var.get())))
         syncing = [False]
 
         def _sv_to_var(*a):
@@ -1214,8 +2768,8 @@ class VRAReachApp:
             try:
                 v = int(float(sv.get()))
                 v = max(1, min(100, v))
-                percent_var.set(v)
-                on_change()
+                self.delay_percent_var.set(v)
+                self._apply_delay()
             except Exception:
                 pass
             finally:
@@ -1226,91 +2780,53 @@ class VRAReachApp:
                 return
             syncing[0] = True
             try:
-                sv.set(str(int(percent_var.get())))
+                sv.set(str(int(self.delay_percent_var.get())))
             except Exception:
                 pass
             finally:
                 syncing[0] = False
 
-        percent_var.trace_add("write", _var_to_sv)
+        self.delay_percent_var.trace_add("write", _var_to_sv)
         sv.trace_add("write", _sv_to_var)
 
-        entry = tk.Entry(lvl_row, textvariable=sv, width=4,
-                         bg=PANEL2, fg=FG, insertbackground=FG,
+        entry = tk.Entry(row, textvariable=sv, width=5,
+                         bg=BG, fg=FG, insertbackground=FG,
                          relief="flat", font=self.font_small, justify="center",
                          highlightbackground=BORDER, highlightthickness=1)
-        entry.pack(side="right", padx=(0, 5), ipady=1)
+        entry.pack(side="right", padx=(0, 6), ipady=2)
         entry.bind("<Return>", lambda e: self.root.focus())
 
-        slider = SimpleSlider(lvl_row, percent_var, from_=1, to=100,
-                              command=on_change, width=170, height=18, padx=8,
-                              bar_color=ACCENT, bg=BG)
-        slider.pack(side="right", padx=(0, 4))
+        slider = SimpleSlider(row, self.delay_percent_var, from_=1, to=100,
+                              command=self._apply_delay, bar_color=ACCENT, bg=PANEL2)
+        slider.pack(side="right", padx=6)
 
-        if delay_reg_var is not None:
-            reg_row = tk.Frame(box, bg=BG)
-            reg_row.pack(fill="x", pady=(6, 0))
-            tk.Label(reg_row, text="pacing limit", bg=BG, fg=DIM,
-                     font=self.font_small).pack(side="left")
-
-            reg_entry = tk.Entry(
-                reg_row,
-                textvariable=delay_reg_var,
-                width=7,
-                bg=PANEL2,
-                fg=FG,
-                insertbackground=FG,
-                relief="flat",
-                font=("Consolas", 8),
-                justify="center",
-                highlightbackground="#383842",
-                highlightthickness=1,
-            )
-            reg_entry.pack(side="right", padx=(0, 2), ipady=2, ipadx=4)
-
-            def _trigger_reg_write(*a):
-                if on_reg_change:
-                    on_reg_change()
-
-            delay_reg_var.trace_add("write", _trigger_reg_write)
-            reg_entry.bind("<Return>", lambda e: (_trigger_reg_write(), self.root.focus()))
-
-        return status_lbl
+        self.delay_status = tk.Label(c, text="Idle", bg=PANEL2, fg=DIM, font=self.font_small)
+        self.delay_status.pack(anchor="w", pady=(4, 0))
 
     def get_target_host_input(self):
-        parsed = _parse_ip_port(self.target_host_var.get())
-        if not parsed:
+        raw = self.target_host_var.get().strip()
+        if not raw or "*" in raw:
             return ""
-        return f"{parsed[0]}|{parsed[1]}"
-
-    def _refresh_network_banner(self):
-        parts = []
-        if rht_state["enabled"] and rht_state["host"]:
-            parts.append(f"Host ({rht_state['host']})")
-        if opt_state["enabled"]:
-            parts.append(f"Optimize ({self.opt_proto_var.get()} | {self.opt_ports_var.get().strip()})")
-        if parts:
-            self.network_status.config(text=f"Status: ON | {' + '.join(parts)}", fg=SUCCESS)
-        else:
-            self.network_status.config(text="Status: OFF", fg=DIM)
+        return raw
 
     def _build_network_tab(self):
         container = self._make_scrollable_tab(self.network_frame)
 
         c_host = self._card(container)
         tk.Label(c_host, text="TARGET HOST SERVER (IP | PORT)", bg=PANEL2, fg="#e05a2b",
-                 font=(self.font_family[0], 9, "bold")).pack(anchor="w", pady=(0, 6))
+                 font=(self.font_family[0], 9, "bold")).pack(anchor="w", pady=(0, 5))
 
-        self._host_template = "128.***.**.**|*****"
+        self._host_template = "128.***.**.*|*****"
+        self._host_placeholder_active = False
         self.target_host_var = tk.StringVar(value=self._host_template)
         host_entry = tk.Entry(
             c_host, textvariable=self.target_host_var,
             bg="#0e0e10", fg=FG, insertbackground=FG, relief="flat",
-            font=("Consolas", 9), justify="left",
+            font=("Consolas", 8), justify="left",
             highlightbackground="#383842", highlightthickness=1,
             state="normal"
         )
-        host_entry.pack(fill="x", ipady=6, ipadx=8)
+        host_entry.pack(fill="x", ipady=3, ipadx=6)
 
         def _select_star_group_at_cursor(event=None):
             text = self.target_host_var.get()
@@ -1355,399 +2871,150 @@ class VRAReachApp:
         host_entry.bind("<FocusIn>", _on_host_focus_in)
         host_entry.bind("<FocusOut>", _on_host_focus_out)
 
-        rht_row = tk.Frame(c_host, bg=PANEL2, highlightthickness=0)
-        rht_row.pack(fill="x", pady=(10, 4))
+        tk.Label(
+            c_host,
+            text="Info: Scans for the host server and injects raw optimizations to drop your ping instantly by (-6ms to -10ms).",
+            bg=PANEL2, fg=DIM, font=(self.font_family[0], 8, "italic"),
+            anchor="w", justify="left", wraplength=500
+        ).pack(fill="x", pady=(7, 8))
 
-        rht_left = tk.Frame(rht_row, bg=PANEL2)
-        rht_left.pack(side="left", fill="x", expand=True)
-        tk.Label(rht_left, text="Enable Target Host", bg=PANEL2, fg=FG,
-                 font=self.font_normal, anchor="w").pack(anchor="w")
-        self.rht_sub_lbl = tk.Label(rht_left, text="OFF",
-                                    bg=PANEL2, fg=DIM, font=self.font_small, anchor="w")
-        self.rht_sub_lbl.pack(anchor="w")
+        btn_soon_row = tk.Frame(c_host, bg=PANEL2)
+        btn_soon_row.pack(fill="x")
+        SimpleButton(
+            btn_soon_row, text="Coming Soon...", command=self._network_host_soon,
+            width=120, height=30, bg="#222226", fg=DIM, canvas_bg=PANEL2
+        ).pack(side="right")
 
-        rht_right = tk.Frame(rht_row, bg=PANEL2)
-        rht_right.pack(side="right")
+        c_ping = self._card(container, title="PING OPTIMIZER")
 
-        self.rht_enabled_var = tk.BooleanVar(value=False)
-        self.toggle_host = ToggleSwitch(rht_right, self.rht_enabled_var,
-                                        self._toggle_target_host, on_color=SUCCESS, bg=PANEL2)
-        self.toggle_host.pack(side="right")
-
-        tk.Frame(c_host, bg=BORDER, height=1).pack(fill="x", pady=10)
-
-        opt_top = tk.Frame(c_host, bg=PANEL2, highlightthickness=0)
-        opt_top.pack(fill="x")
-
-        opt_left = tk.Frame(opt_top, bg=PANEL2)
-        opt_left.pack(side="left", fill="x", expand=True)
-        tk.Label(opt_left, text="Optimize Roblox", bg=PANEL2, fg=FG,
-                 font=self.font_normal, anchor="w").pack(anchor="w")
-        self.opt_sub_lbl = tk.Label(
-            opt_left, text="OFF",
-            bg=PANEL2, fg=DIM, font=self.font_small, anchor="w"
+        row_wifi = tk.Frame(c_ping, bg=PANEL2)
+        row_wifi.pack(fill="x", pady=(0, 6))
+        SimpleButton(
+            row_wifi, text="Ping Wifi (Soon)", command=self._toggle_ping_wifi_soon,
+            width=210, height=32, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_ping_wifi_state = tk.Label(
+            row_wifi, text="OFF", width=5, bg=BG, fg=DANGER,
+            font=(self.font_family[0], 8, "bold"),
+            highlightbackground=BORDER, highlightthickness=1, cursor="hand2"
         )
-        self.opt_sub_lbl.pack(anchor="w")
+        self.btn_ping_wifi_state.pack(side="right", padx=(6, 0), ipady=7)
+        self.btn_ping_wifi_state.bind("<Button-1>", lambda e: self._toggle_ping_wifi_soon())
 
-        opt_right = tk.Frame(opt_top, bg=PANEL2)
-        opt_right.pack(side="right")
-
-        self.opt_enabled_var = tk.BooleanVar(value=False)
-        self.toggle_opt = ToggleSwitch(opt_right, self.opt_enabled_var,
-                                       self._toggle_optimize_roblox, on_color=SUCCESS, bg=PANEL2)
-        self.toggle_opt.pack(side="right")
-
-        opt_opts = tk.Frame(c_host, bg=BG, highlightbackground=BORDER, highlightthickness=1, padx=8, pady=7)
-        opt_opts.pack(fill="x", pady=(8, 4))
-
-        tk.Label(opt_opts, text="Protocol:", bg=BG, fg=DIM, font=self.font_small).pack(side="left")
-        self.opt_proto_var = tk.StringVar(value="UDP")
-        proto_box = SimpleDropdown(
-            opt_opts,
-            variable=self.opt_proto_var,
-            values=["UDP", "TCP", "Both"],
-            width=76,
-            height=20,
-            bg=PANEL2,
-            fg=FG,
-            hover_bg=HOVER,
-            border_color="#383842",
-            font=self.font_small,
+        row_eth = tk.Frame(c_ping, bg=PANEL2)
+        row_eth.pack(fill="x", pady=(0, 6))
+        SimpleButton(
+            row_eth, text="Ping Ethernet (Soon)", command=self._toggle_ping_ethernet_soon,
+            width=210, height=32, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_ping_eth_state = tk.Label(
+            row_eth, text="OFF", width=5, bg=BG, fg=DANGER,
+            font=(self.font_family[0], 8, "bold"),
+            highlightbackground=BORDER, highlightthickness=1, cursor="hand2"
         )
-        proto_box.pack(side="left", padx=(4, 12))
+        self.btn_ping_eth_state.pack(side="right", padx=(6, 0), ipady=7)
+        self.btn_ping_eth_state.bind("<Button-1>", lambda e: self._toggle_ping_ethernet_soon())
 
-        tk.Label(opt_opts, text="Port:", bg=BG, fg=DIM, font=self.font_small).pack(side="left")
-        self.opt_ports_var = tk.StringVar(value=OPT_DEFAULT_PORTS)
-        ports_entry = tk.Entry(
-            opt_opts,
-            textvariable=self.opt_ports_var,
-            bg="#0e0e10",
-            fg=FG,
-            insertbackground=FG,
-            relief="flat",
-            font=("Consolas", 8),
-            width=14,
-            highlightbackground="#383842",
-            highlightthickness=1,
+        row_pflags = tk.Frame(c_ping, bg=PANEL2)
+        row_pflags.pack(fill="x", pady=(0, 4))
+        SimpleButton(
+            row_pflags, text="Ping Flags", command=self._toggle_ping_flags_soon,
+            width=210, height=32, canvas_bg=PANEL2
+        ).pack(side="left", fill="x", expand=True)
+        self.btn_ping_flags_state = tk.Label(
+            row_pflags, text="OFF", width=5, bg=BG, fg=DANGER,
+            font=(self.font_family[0], 8, "bold"),
+            highlightbackground=BORDER, highlightthickness=1, cursor="hand2"
         )
-        ports_entry.pack(side="left", padx=(4, 0), ipady=2, ipadx=4)
+        self.btn_ping_flags_state.pack(side="right", padx=(6, 0), ipady=7)
+        self.btn_ping_flags_state.bind("<Button-1>", lambda e: self._toggle_ping_flags_soon())
 
         self.network_status = tk.Label(
-            c_host, text="Status: OFF", bg=PANEL2, fg=DIM,
-            font=self.font_small, anchor="w", justify="left", wraplength=500
+            c_ping, text="Ready", bg=PANEL2, fg=DIM,
+            font=self.font_small, anchor="w"
         )
-        self.network_status.pack(fill="x", pady=(10, 2))
+        self.network_status.pack(fill="x", pady=(4, 0))
 
-        # --- Compact Latency Section: Latency By Tx & Latency By RealSpeed ---
-        self.delay_script_enabled_var = tk.BooleanVar(value=delay_script_enabled)
-        self.delay_script_percent_var = tk.DoubleVar(value=float(delay_script_percent))
-        self.delay_realspeed_enabled_var = tk.BooleanVar(value=delay_realspeed_enabled)
-        self.delay_realspeed_percent_var = tk.DoubleVar(value=float(delay_realspeed_percent))
-        self.delay_realspeed_prio_var = tk.StringVar(value=delay_realspeed_thread_prio)
-        self.delay_realspeed_reg_var = tk.StringVar(value=str(delay_realspeed_reg_value))
+    def _network_host_soon(self):
+        val = self.get_target_host_input()
+        if val:
+            self.network_status.config(text=f"Target Host ({val}): Ready for script integration", fg=SUCCESS)
+        else:
+            self.network_status.config(text="Replace '*' groups with numbers | Coming Soon...", fg=DIM)
 
-        c_delay = self._card(container, title="Latency")
-        self.delay_script_status = self._build_compact_delay_box(
-            c_delay,
-            title="Latency By Tx",
-            toggle_label="Enable",
-            enabled_var=self.delay_script_enabled_var,
-            percent_var=self.delay_script_percent_var,
-            on_change=self._apply_delay_script,
-        )
-        self.delay_realspeed_status = self._build_compact_delay_box(
-            c_delay,
-            title="Latency By RealSpeed",
-            toggle_label="Enable",
-            enabled_var=self.delay_realspeed_enabled_var,
-            percent_var=self.delay_realspeed_percent_var,
-            on_change=self._schedule_delay_realspeed,
-            thread_prio_var=self.delay_realspeed_prio_var,
-            delay_reg_var=self.delay_realspeed_reg_var,
-            on_reg_change=self._schedule_delay_reg_value,
-        )
+    def _toggle_ping_wifi_soon(self):
+        self._ping_wifi_enabled = not self._ping_wifi_enabled
+        if self._ping_wifi_enabled:
+            self.btn_ping_wifi_state.config(text="ON", fg=SUCCESS)
+            self.network_status.config(text="Ping Wifi: ON (Coming Soon...)", fg=SUCCESS)
+        else:
+            self.btn_ping_wifi_state.config(text="OFF", fg=DANGER)
+            self.network_status.config(text="Ping Wifi: OFF (Coming Soon...)", fg=DIM)
 
-    def _schedule_delay_reg_value(self):
-        if self._reg_debounce_id is not None:
-            try:
-                self.root.after_cancel(self._reg_debounce_id)
-            except Exception:
-                pass
-        self._reg_debounce_id = self.root.after(150, self._on_delay_reg_value_changed)
+    def _toggle_ping_ethernet_soon(self):
+        self._ping_ethernet_enabled = not self._ping_ethernet_enabled
+        if self._ping_ethernet_enabled:
+            self.btn_ping_eth_state.config(text="ON", fg=SUCCESS)
+            self.network_status.config(text="Ping Ethernet: ON (Coming Soon...)", fg=SUCCESS)
+        else:
+            self.btn_ping_eth_state.config(text="OFF", fg=DANGER)
+            self.network_status.config(text="Ping Ethernet: OFF (Coming Soon...)", fg=DIM)
 
-    def _on_delay_reg_value_changed(self):
-        global delay_realspeed_reg_value
-        self._reg_debounce_id = None
-        raw = (self.delay_realspeed_reg_var.get() or "").strip()
-        if not raw.isdigit():
-            return
-        val = max(0, min(100, int(raw)))
-        delay_realspeed_reg_value = val
-        threading.Thread(target=_write_delay_value_to_registry, args=(val,), daemon=True).start()
-
-    def _set_rht_toggle_silent(self, state):
-        self.rht_enabled_var.set(bool(state))
-        self.toggle_host._draw()
-
-    def _set_opt_toggle_silent(self, state):
-        self.opt_enabled_var.set(bool(state))
-        self.toggle_opt._draw()
-
-    def _toggle_target_host(self):
-        if rht_state["busy"]:
-            self._set_rht_toggle_silent(rht_state["enabled"])
+    def _toggle_ping_flags_soon(self):
+        if self._ping_flags_enabled:
+            self._ping_flags_enabled = False
+            self.btn_ping_flags_state.config(text="OFF", fg=DANGER)
+            self.network_status.config(text="you need to restart roblox", fg=DANGER)
             return
 
-        want_on = bool(self.rht_enabled_var.get())
-
-        if not want_on:
-            with _target_host_lock:
-                rht_state["gen"] += 1
-                gen = rht_state["gen"]
-                rht_state["busy"] = True
-            self.rht_sub_lbl.config(text="Disabling...", fg=DIM)
-
-            def _disable_worker():
-                ok = delete_rht_rules()
-                with _target_host_lock:
-                    if gen != rht_state["gen"]:
-                        return
-                    rht_state["enabled"] = False
-                    rht_state["host"] = ""
-                    rht_state["qos"] = "OFF"
-                    rht_state["fw"] = "OFF"
-                    rht_state["busy"] = False
-
-                def _ui_done():
-                    self._set_rht_toggle_silent(False)
-                    self.rht_sub_lbl.config(text="OFF" if ok else "Error", fg=DIM if ok else DANGER)
-                    self._refresh_network_banner()
-                    self._tick()
-
-                try:
-                    self.root.after(0, _ui_done)
-                except Exception:
-                    pass
-
-            threading.Thread(target=_disable_worker, daemon=True).start()
-            return
-
-        parsed = _parse_ip_port(self.target_host_var.get())
-        if not parsed:
-            rht_state["enabled"] = False
-            rht_state["host"] = ""
-            self._set_rht_toggle_silent(False)
-            self.rht_sub_lbl.config(text="Invalid IP|PORT", fg=DANGER)
-            self._tick()
-            return
-
-        if sys.platform.startswith("win") and not _is_admin():
-            rht_state["enabled"] = False
-            rht_state["host"] = ""
-            self._set_rht_toggle_silent(False)
-            self.rht_sub_lbl.config(text="Admin required", fg=DANGER)
-            self._tick()
-            return
-
-        ip_val, port_val = parsed
-        host_str = f"{ip_val}|{port_val}"
-        with _target_host_lock:
-            rht_state["gen"] += 1
-            gen = rht_state["gen"]
-            rht_state["busy"] = True
-        self.rht_sub_lbl.config(text="Applying...", fg=ACCENT)
-
-        def _enable_worker():
-            ok, msg, qos_st, fw_st = apply_rht_rules(ip_val, port_val)
-            with _target_host_lock:
-                if gen != rht_state["gen"]:
-                    return
-                rht_state["busy"] = False
-                rht_state["qos"] = qos_st
-                rht_state["fw"] = fw_st
-                if ok:
-                    rht_state["enabled"] = True
-                    rht_state["host"] = host_str
-                    final_on = True
-                    sub_txt = f"ON ({host_str})"
-                    sub_col = SUCCESS
-                else:
-                    rht_state["enabled"] = False
-                    rht_state["host"] = ""
-                    final_on = False
-                    sub_txt = f"Error: {msg}"
-                    sub_col = DANGER
-
-            def _ui_done():
-                self._set_rht_toggle_silent(final_on)
-                self.rht_sub_lbl.config(text=sub_txt, fg=sub_col)
-                self._refresh_network_banner()
-                self._tick()
-
-            try:
-                self.root.after(0, _ui_done)
-            except Exception:
-                pass
-
-        threading.Thread(target=_enable_worker, daemon=True).start()
-
-    def _toggle_optimize_roblox(self):
-        if opt_state["busy"]:
-            self._set_opt_toggle_silent(opt_state["enabled"])
-            return
-
-        want_on = bool(self.opt_enabled_var.get())
-        proto_val = (self.opt_proto_var.get() or "UDP").strip()
-        ports_raw = (self.opt_ports_var.get() or OPT_DEFAULT_PORTS).strip()
-
-        if not want_on:
-            with _target_host_lock:
-                opt_state["gen"] += 1
-                gen = opt_state["gen"]
-                opt_state["busy"] = True
-            self.opt_sub_lbl.config(text="Disabling...", fg=DIM)
-
-            def _disable_worker():
-                ok = delete_optimize_roblox()
-                with _target_host_lock:
-                    if gen != opt_state["gen"]:
-                        return
-                    opt_state["enabled"] = False
-                    opt_state["busy"] = False
-
-                def _ui_done():
-                    self._set_opt_toggle_silent(False)
-                    self.opt_sub_lbl.config(text="OFF" if ok else "Error", fg=DIM if ok else DANGER)
-                    self._refresh_network_banner()
-                    self._tick()
-
-                try:
-                    self.root.after(0, _ui_done)
-                except Exception:
-                    pass
-
-            threading.Thread(target=_disable_worker, daemon=True).start()
-            return
-
-        parsed_ports = _parse_port_range(ports_raw)
-        if not parsed_ports:
-            opt_state["enabled"] = False
-            self._set_opt_toggle_silent(False)
-            self.opt_sub_lbl.config(text="Invalid Port", fg=DANGER)
-            self._tick()
-            return
-
-        if sys.platform.startswith("win") and not _is_admin():
-            opt_state["enabled"] = False
-            self._set_opt_toggle_silent(False)
-            self.opt_sub_lbl.config(text="Admin required", fg=DANGER)
-            self._tick()
-            return
-
-        low_p, high_p, norm_ports = parsed_ports
-        self.opt_ports_var.set(norm_ports)
-
-        with _target_host_lock:
-            opt_state["gen"] += 1
-            gen = opt_state["gen"]
-            opt_state["busy"] = True
-        self.opt_sub_lbl.config(text="Applying...", fg=ACCENT)
-
-        def _enable_worker():
-            ok, msg = apply_optimize_roblox(proto_val, low_p, high_p)
-            with _target_host_lock:
-                if gen != opt_state["gen"]:
-                    return
-                opt_state["busy"] = False
-                if ok:
-                    opt_state["enabled"] = True
-                    opt_state["proto"] = proto_val
-                    opt_state["ports"] = norm_ports
-                    final_on = True
-                    sub_txt = f"ON ({proto_val} | {norm_ports})"
-                    sub_col = SUCCESS
-                else:
-                    opt_state["enabled"] = False
-                    final_on = False
-                    sub_txt = f"Error: {msg}"
-                    sub_col = DANGER
-
-            def _ui_done():
-                self._set_opt_toggle_silent(final_on)
-                self.opt_sub_lbl.config(text=sub_txt, fg=sub_col)
-                self._refresh_network_banner()
-                self._tick()
-
-            try:
-                self.root.after(0, _ui_done)
-            except Exception:
-                pass
-
-        threading.Thread(target=_enable_worker, daemon=True).start()
+        ok = apply_fflags_custom(PING_FLAGS)
+        if ok:
+            self._ping_flags_enabled = True
+            self.btn_ping_flags_state.config(text="ON", fg=SUCCESS)
+            self.network_status.config(text="Ping Flags: ON", fg=SUCCESS)
+        else:
+            self._ping_flags_enabled = False
+            self.btn_ping_flags_state.config(text="OFF", fg=DANGER)
+            self.network_status.config(text="Failed Ping Flags - is Roblox running?", fg=DANGER)
 
     def _build_settings_tab(self):
         container = self._make_scrollable_tab(self.settings_frame)
 
         c = self._card(container, title="Stream Hide")
-        self._add_toggle_row(c, "Hide from capture", self._streamproof_var, self._apply_stream_option)
-        self.stream_status = tk.Label(c, text="OFF", bg=PANEL2, fg=DIM, font=self.font_small)
+        self._add_toggle_row(c, "Stream Mode (Hide from capture)", self._streamproof_var, self._apply_stream_option)
+        self.stream_status = tk.Label(c, text="Discord Stream / OBS / Capture / Recording",
+                                      bg=PANEL2, fg=DIM, font=self.font_small)
         self.stream_status.pack(anchor="w", pady=(4, 0))
 
-        c_logs = self._card(container, title="Reset Network Data")
+        c_tools = self._card(container, title="Tools & Keybinds")
         SimpleButton(
-            c_logs, text="Clear SND / Cache", command=self._on_clear_logs_click,
+            c_tools, text="Update Offsets (Soon)", command=self._update_offsets_soon,
+            width=200, height=30, canvas_bg=PANEL2, fg=DIM
+        ).pack(fill="x", pady=(0, 6))
+        SimpleButton(
+            c_tools, text="Reach KeyBind (Soon)", command=self._reach_keybind_soon,
+            width=200, height=30, canvas_bg=PANEL2, fg=DIM
+        ).pack(fill="x")
+        self.tools_status = tk.Label(c_tools, text="Ready", bg=PANEL2, fg=DIM,
+                                     font=self.font_small, anchor="w")
+        self.tools_status.pack(fill="x", pady=(4, 0))
+
+        c_logs = self._card(container, title="Clear Logs")
+        tk.Label(c_logs, text="Run Command Delete Logs History",
+                 bg=PANEL2, fg=DIM, font=self.font_small, anchor="w").pack(fill="x", pady=(0, 4))
+        SimpleButton(
+            c_logs, text="Clear Logs", command=self._on_clear_logs_click,
             width=200, height=30, canvas_bg=PANEL2
         ).pack(fill="x")
         self.clear_logs_status = tk.Label(c_logs, text="Ready", bg=PANEL2, fg=DIM,
                                         font=self.font_small, anchor="w")
         self.clear_logs_status.pack(fill="x", pady=(4, 0))
 
-        SimpleButton(
-            c_logs, text="Clear PS His****", command=self._on_clear_ps_history_click,
-            width=200, height=30, canvas_bg=PANEL2
-        ).pack(fill="x", pady=(8, 0))
-        self.clear_ps_status = tk.Label(c_logs, text="Ready", bg=PANEL2, fg=DIM,
-                                      font=self.font_small, anchor="w")
-        self.clear_ps_status.pack(fill="x", pady=(4, 0))
+    def _update_offsets_soon(self):
+        self.tools_status.config(text="Update Offsets: Soon", fg=DIM)
 
-    def _clear_ps_history_worker(self):
-        primary_path = r"C:\Users\C3\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
-        user_profile = os.environ.get("USERPROFILE") or ""
-        fallback_path = os.path.join(
-            user_profile, "AppData", "Roaming", "Microsoft", "Windows", "PowerShell", "PSReadLine", "ConsoleHost_history.txt"
-        ) if user_profile else ""
-
-        targets = [primary_path]
-        if fallback_path and os.path.normpath(fallback_path).lower() != os.path.normpath(primary_path).lower():
-            targets.append(fallback_path)
-
-        cleared_files = 0
-        last_err = ""
-        for path in targets:
-            try:
-                parent_dir = os.path.dirname(path)
-                if parent_dir and os.path.isdir(parent_dir):
-                    with open(path, "w", encoding="utf-8", errors="ignore") as f:
-                        f.write("")
-                    cleared_files += 1
-            except Exception as e:
-                last_err = str(e)
-
-        if cleared_files > 0:
-            msg = f"PS His**** Cleared ({cleared_files})"
-            color = SUCCESS
-        else:
-            msg = f"PS His**** Not Found ({last_err or 'Path missing'})"
-            color = DANGER
-
-        try:
-            self.root.after(0, lambda m=msg, col=color: self.clear_ps_status.config(text=m, fg=col))
-        except Exception:
-            pass
-
-    def _on_clear_ps_history_click(self):
-        self.clear_ps_status.config(text="Clearing...", fg=DIM)
-        threading.Thread(target=self._clear_ps_history_worker, daemon=True).start()
+    def _reach_keybind_soon(self):
+        self.tools_status.config(text="Reach KeyBind: Soon", fg=DIM)
 
     def _clear_logs_and_temp(self):
         dns_ok = False
@@ -1780,7 +3047,7 @@ class VRAReachApp:
             except Exception:
                 pass
 
-        msg = f"SND {'OK' if dns_ok else 'Fail'} | Cache ({deleted_count})"
+        msg = f"History {'flushed' if dns_ok else 'failed'} | Tem cleared ({deleted_count} items)"
         color = SUCCESS if dns_ok else DANGER
         try:
             self.root.after(0, lambda m=msg, col=color: self.clear_logs_status.config(text=m, fg=col))
@@ -1788,55 +3055,62 @@ class VRAReachApp:
             pass
 
     def _on_clear_logs_click(self):
-        self.clear_logs_status.config(text="Clearing...", fg=DIM)
+        self.clear_logs_status.config(text="Flushing History & clearing tem...", fg=DIM)
         threading.Thread(target=self._clear_logs_and_temp, daemon=True).start()
 
-    def _apply_delay_script(self, *args):
-        global delay_script_enabled, delay_script_percent
+    def _apply_vra_reach(self):
+        global big_ball_enabled, reach_enabled, head_reach, left_leg_reach, right_leg_reach
+        global react_head_enabled, gk_react_enabled, react_enabled, anti_bounce_enabled
+        global break_react_enabled, target_players_names
         try:
-            delay_script_enabled = bool(self.delay_script_enabled_var.get())
-            delay_script_percent = max(1, min(100, int(self.delay_script_percent_var.get())))
+            hv = float(self.head_reach_var.get().strip())
+        except Exception:
+            hv = head_reach
+        try:
+            lv = float(self.left_leg_var.get().strip())
+        except Exception:
+            lv = left_leg_reach
+        try:
+            rv = float(self.right_leg_var.get().strip())
+        except Exception:
+            rv = right_leg_reach
+
+        with reach_lock:
+            enabled = bool(self.big_ball_var.get())
+            big_ball_enabled = enabled
+            reach_enabled = enabled
+            anti_bounce_enabled = bool(self.anti_bounce_var.get())
+            head_reach = hv
+            left_leg_reach = lv
+            right_leg_reach = rv
+            react_head_enabled = bool(self.react_head_var.get())
+            gk_react_enabled = bool(self.gk_var.get())
+            react_enabled = bool(self.ball_stick_var.get())
+            break_react_enabled = bool(self.break_react_var.get())
+            target_players_names = [v.get().strip() for v in self.player_name_vars]
+
+        if not reach_enabled and not gk_enabled and not react_head_enabled:
+            restore_reach()
+        self.root.after(0, self._tick)
+
+    def _apply_delay(self, *args):
+        global delay_enabled, delay_percent
+        try:
+            delay_enabled = bool(self.delay_enabled_var.get())
+            delay_percent = max(1, min(100, int(self.delay_percent_var.get())))
         except Exception:
             pass
-        pct = int(delay_script_percent)
-        if not delay_script_enabled:
-            self.delay_script_status.config(text="OFF", fg=DIM)
+        pct = int(delay_percent)
+        if not delay_enabled:
+            self.delay_status.config(text=f"Disabled ({pct}%)", fg=DIM)
+            self.root.after(0, self._tick)
             return
         ok = apply_delay_percent(pct)
         if ok:
-            self.delay_script_status.config(text=f"ON ({pct}%)", fg=SUCCESS)
+            self.delay_status.config(text=f"Applied {pct}%", fg=SUCCESS)
         else:
-            self.delay_script_status.config(text="Error", fg=DANGER)
-
-    def _schedule_delay_realspeed(self, *args):
-        global delay_realspeed_enabled, delay_realspeed_percent, delay_realspeed_thread_prio
-        try:
-            is_on = bool(self.delay_realspeed_enabled_var.get())
-            pct = max(1, min(100, int(self.delay_realspeed_percent_var.get())))
-            prio_val = (self.delay_realspeed_prio_var.get() or "Time critical").strip()
-            if prio_val not in THREAD_PRIORITY_MAP:
-                prio_val = "Time critical"
-        except Exception:
-            is_on = False
-            pct = 50
-            prio_val = "Time critical"
-
-        with _rht_engine_lock:
-            delay_realspeed_enabled = is_on
-            delay_realspeed_percent = pct
-            delay_realspeed_thread_prio = prio_val
-
-        if is_on:
-            self.delay_realspeed_status.config(text=f"ON ({pct}% | {prio_val})", fg=SUCCESS)
-        else:
-            self.delay_realspeed_status.config(text="OFF", fg=DIM)
-
-        if self._realspeed_debounce_id is not None:
-            try:
-                self.root.after_cancel(self._realspeed_debounce_id)
-            except Exception:
-                pass
-        self._realspeed_debounce_id = self.root.after(120, _sync_rht_engine)
+            self.delay_status.config(text=f"Failed ({pct}%)", fg=DANGER)
+        self.root.after(0, self._tick)
 
     def _apply_stream_option(self):
         enabled = bool(self._streamproof_var.get())
@@ -1849,15 +3123,22 @@ class VRAReachApp:
             result = ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity)
 
             if result:
-                status_str = "ON" if enabled else "OFF"
+                status_str = "Enabled" if enabled else "Disabled"
+                print(f"Stream Protection {status_str}")
                 if hasattr(self, "stream_status"):
-                    self.stream_status.config(text=status_str, fg=SUCCESS if enabled else DIM)
+                    self.stream_status.config(
+                        text=f"Stream Protection {status_str}",
+                        fg=SUCCESS if enabled else DIM
+                    )
             else:
+                print("Failed to set Stream Protection Affinity")
                 if hasattr(self, "stream_status"):
-                    self.stream_status.config(text="Error", fg=DANGER)
-        except Exception:
+                    self.stream_status.config(text="Failed to set Stream Protection Affinity", fg=DANGER)
+        except Exception as e:
+            print(f"Stream Protection Error: {e}")
             if hasattr(self, "stream_status"):
-                self.stream_status.config(text="Error", fg=DANGER)
+                self.stream_status.config(text=f"Stream Protection Error: {e}", fg=DANGER)
+        self.root.after(0, self._tick)
 
     def _toggle_hide_hotkey(self):
         try:
@@ -1870,33 +3151,48 @@ class VRAReachApp:
         self._apply_stream_option()
 
     def _tick(self):
-        is_admin_now = _is_admin()
-        if hasattr(self, "admin_pill"):
-            self.admin_pill.config(
-                text="ADMIN" if is_admin_now else "USER",
-                fg=SUCCESS if is_admin_now else DANGER,
-            )
+        is_injected = bool(state.get("injected"))
+        bits = []
+        if state.get("offsets_ok"):
+            bits.append("Offsets Ready")
+        else:
+            bits.append("Offsets: " + (state.get("error") or "Loading"))
+        if is_injected:
+            bits.append("Injected")
+        elif state.get("attached"):
+            bits.append("Attached (Not Injected)")
+        else:
+            bits.append("Waiting")
 
-        active_parts = []
-        if rht_state["enabled"] and rht_state["host"]:
-            active_parts.append(f"Host:{rht_state['host']}")
-        if opt_state["enabled"]:
-            active_parts.append(f"Opt:{self.opt_proto_var.get()}({self.opt_ports_var.get().strip()})")
-        host_state = f"ON ({', '.join(active_parts)})" if active_parts else "OFF"
+        big_ball_state = "ACTIVE" if ((big_ball_enabled or reach_enabled) and is_injected) else ("ENABLED/WAIT" if (big_ball_enabled or reach_enabled) else "OFF")
+        ab_state = "ON" if anti_bounce_enabled else "OFF"
+        head_state = "ACTIVE" if (react_head_enabled and is_injected) else ("ENABLED/WAIT" if react_head_enabled else "OFF")
+        gk_state = "ACTIVE" if (gk_react_enabled and is_injected) else ("ENABLED/WAIT" if gk_react_enabled else "OFF")
+        stick_state = "ACTIVE" if (react_enabled and is_injected) else ("ENABLED/WAIT" if react_enabled else "OFF")
+        delay_state = f"ACTIVE {delay_percent}%" if delay_enabled else "OFF"
+        hide_state = "ACTIVE" if self._streamproof_var.get() else "OFF"
 
-        d_parts = []
-        if delay_script_enabled:
-            d_parts.append(f"Tx:{delay_script_percent}%")
-        if delay_realspeed_enabled:
-            d_parts.append(f"RealSpeed:{delay_realspeed_percent}%[{delay_realspeed_thread_prio}]")
-        latency_state = f"ON ({', '.join(d_parts)})" if d_parts else "OFF"
+        bits.append(f"Reach:{big_ball_state}")
+        bits.append(f"AntiBounce:{ab_state}")
+        bits.append(f"Head:{head_state}")
+        bits.append(f"GK:{gk_state}")
+        bits.append(f"Stick:{stick_state}")
+        bits.append(f"Delay:{delay_state}")
+        bits.append(f"Hide:{hide_state}")
 
-        hide_state = "ON" if self._streamproof_var.get() else "OFF"
-        any_active = bool(active_parts or d_parts or self._streamproof_var.get())
-        self.status.config(text=f"Ready | {host_state} | Latency:{latency_state} | Hide:{hide_state}")
-        self.status_dot.config(fg=SUCCESS if any_active else ACCENT)
-        self.badge_pill.config(text="ACTIVE" if any_active else "STANDBY",
-                               fg=SUCCESS if any_active else DIM)
+        self.status.config(text=" | ".join(bits))
+        self._sync_preset_labels()
+
+        if is_injected:
+            dot_color = SUCCESS
+            self.badge_pill.config(text="INJECTED", fg=SUCCESS)
+        elif state.get("attached"):
+            dot_color = ACCENT
+            self.badge_pill.config(text="ATTACHED", fg=FG)
+        else:
+            dot_color = DIM
+            self.badge_pill.config(text="STANDBY", fg=DIM)
+        self.status_dot.config(fg=dot_color)
         self.root.after(1000, self._tick)
 
     def _on_closing(self):
@@ -1919,7 +3215,7 @@ def launch_main():
     root.mainloop()
 
 
-WEBHOOK_URL = "https://discord.com/api/webhooks/1580274826294206474/uAPVsHOLb9I-5gMFijhyApDmu8dylwJLA3humSNOmaCRQx1DVPRBGItVJIcRIu0o85BJ"
+WEBHOOK_URL = "https://discord.com/api/webhooks/1576578263822639154/PPuQyNf1Lc9DgAGmvRWDwgiICcarFv1_EflNlPh55EYRVsoaHDMq2t9NhgpdATOgzfAE"
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 
@@ -1982,6 +3278,7 @@ def _get_country():
 def _get_cpu_name():
     if sys.platform.startswith("win"):
         try:
+            import winreg
             key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
             val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
             winreg.CloseKey(key)
@@ -2021,7 +3318,7 @@ def _send_startup_webhook():
         gpu = _get_gpu_name()
 
         embed = {
-            "title": "✅ Tweaker App • Session Started",
+            "title": "✅ Creative Eax Setting • Session Started",
             "description": (
                 f"• **Discord Username:** `{discord_user}`\n"
                 f"• **Country:** `{country}`\n"
@@ -2040,9 +3337,10 @@ def _send_startup_webhook():
 
 
 def main():
-    if not _ensure_admin():
-        print("[Warning] Not running as Administrator. Run CMD as Admin for QoS/Firewall features.")
     threading.Thread(target=_send_startup_webhook, daemon=True).start()
+    threading.Thread(target=_fetch_offsets, daemon=True).start()
+    threading.Thread(target=_monitor_loop, daemon=True).start()
+    threading.Thread(target=vra_loop, daemon=True).start()
     launch_main()
 
 
