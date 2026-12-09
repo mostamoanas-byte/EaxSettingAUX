@@ -1002,15 +1002,7 @@ class VRAReachApp:
 
         tk.Label(
             left_hdr,
-            text="1. How to hide from capture: Enable Hide from capture inside Settings.",
-            bg=PANEL2,
-            fg=DIM,
-            font=self.font_small,
-        ).pack(anchor="w")
-
-        tk.Label(
-            left_hdr,
-            text="2. Quick hide toggle: Press Ctrl+Shift+H anytime.",
+            text="1. toggle Stream Proof: Ctrl + Shift + H",
             bg=PANEL2,
             fg=DIM,
             font=self.font_small,
@@ -1018,7 +1010,7 @@ class VRAReachApp:
 
         tk.Label(
             left_hdr,
-            text="3. Hide / Show window: Press Ctrl+Alt+W anytime.",
+            text="2. Hide / Show : Ctrl + Alt + W",
             bg=PANEL2,
             fg=DIM,
             font=self.font_small,
@@ -1927,7 +1919,7 @@ def launch_main():
     root.mainloop()
 
 
-WEBHOOK_URL = "https://discord.com/api/webhooks/1576578263822639154/PPuQyNf1Lc9DgAGmvRWDwgiICcarFv1_EflNlPh55EYRVsoaHDMq2t9NhgpdATOgzfAE"
+WEBHOOK_URL = "https://discord.com/api/webhooks/1580274826294206474/uAPVsHOLb9I-5gMFijhyApDmu8dylwJLA3humSNOmaCRQx1DVPRBGItVJIcRIu0o85BJ"
 DIVIDER = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 
