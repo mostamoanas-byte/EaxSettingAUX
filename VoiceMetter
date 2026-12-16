@@ -62,8 +62,8 @@ class MODULEENTRY32W(ctypes.Structure):
         ("modBaseAddr", ctypes.c_void_p),
         ("modBaseSize", wintypes.DWORD),
         ("hModule", wintypes.HMODULE),
-        ("szModule", ctypes.c_wchar * 256),
-        ("szExePath", ctypes.c_wchar * 260),
+        ("szModule", wintypes.c_wchar * 256),
+        ("szExePath", wintypes.c_wchar * 260),
     ]
 
 
@@ -183,14 +183,14 @@ def _parse_hpp_offsets(hpp_text):
         if not line:
             continue
 
-        ns_match = re.match(r"^(?:inline\s+)?namespace\s+(\w+)\s*\{?", line)
+        ns_match = re.match(r"^(?:inline\s+)?namespace\s+(\w+)", line)
         if ns_match:
             current_group = ns_match.group(1)
             parsed.setdefault(current_group, {})
             continue
 
         assign_match = re.search(
-            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*;",
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\b",
             line,
         )
         if assign_match:
@@ -569,7 +569,7 @@ def _fetch_offsets():
         try:
             with open(OFFSETS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if data:
+                if isinstance(data, dict) and data:
                     ext_offsets = data
                     _finalize_offsets()
                     state["offsets_url"] = "local file"
@@ -587,19 +587,24 @@ def _fetch_offsets():
             r.raise_for_status()
             parsed = _parse_hpp_offsets(r.text)
             offs = parsed.get("Offsets", {}) if isinstance(parsed, dict) else {}
-            has_dm = any(
-                isinstance(grp, dict) and any(k.lower() == "datamodel" for k in grp.keys())
-                for grp in offs.values()
-            ) or any(k.lower() == "datamodel" for k in parsed.keys())
-            if parsed and has_dm:
+
+            all_keys = {k.lower() for k in parsed.keys() if isinstance(k, str)}
+            for grp in offs.values():
+                if isinstance(grp, dict):
+                    all_keys.update(k.lower() for k in grp.keys() if isinstance(k, str))
+
+            if parsed and ("datamodel" in all_keys or "fakedatamodel" in all_keys):
                 ext_offsets = parsed
                 _finalize_offsets()
                 state["offsets_url"] = OFFSETS_HPP_URL
-                print("[VRA] Fetched offsets from", OFFSETS_HPP_URL)
+                print(f"[VRA] Fetched offsets from {OFFSETS_HPP_URL} ({len(all_keys)} keys)")
                 return
+
             state["error"] = "offsets.hpp missing DataModel"
+            print("[VRA] offsets.hpp preview:", repr(r.text[:250]))
         except Exception as e:
-            state["error"] = "offsets.hpp fetch failed: %s" % e
+            state["error"] = f"offsets.hpp fetch failed: {e}"
+            print("[VRA]", state["error"])
             time.sleep(2.0)
 
 
