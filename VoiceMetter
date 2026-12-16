@@ -1,27 +1,25 @@
 import ctypes
-import sys
+import datetime
+import getpass
 import json
 import os
+import platform
+import re
 import shutil
+import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
-import subprocess
-import re
-import asyncio
-import socket
-import getpass
-import datetime
-import platform
 from ctypes import wintypes
+from tkinter import filedialog, ttk
 
+import keyboard
+import requests
 from pymem import Pymem
 from pymem.process import list_processes
-import requests
-import keyboard
-import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFFSETS_PATH = os.path.join(HERE, "offsets.txt")
@@ -2047,7 +2045,7 @@ class SimpleButton(tk.Canvas):
         self.active_bg = active_bg
         self.border_color = border_color
         self.font = font or ("Bahnschrift SemiBold", 9, "bold")
-        self.state = "normal"
+        self._btn_state = "normal"
         self.bind("<Configure>", lambda e: self._draw())
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
@@ -2061,9 +2059,9 @@ class SimpleButton(tk.Canvas):
         h = max(self.winfo_height(), self.winfo_reqheight(), 26)
         fill = self.bg
         outline = self.border_color
-        if self.state == "hover":
+        if self._btn_state == "hover":
             fill = self.hover_bg
-        elif self.state == "active":
+        elif self._btn_state == "active":
             fill = self.active_bg
             outline = ACCENT
         self.create_rectangle(1, 1, w - 1, h - 1, fill=fill, outline=outline, width=1)
@@ -2071,19 +2069,19 @@ class SimpleButton(tk.Canvas):
 
     def _on_enter(self, e):
         self.config(cursor="hand2")
-        self.state = "hover"
+        self._btn_state = "hover"
         self._draw()
 
     def _on_leave(self, e):
-        self.state = "normal"
+        self._btn_state = "normal"
         self._draw()
 
     def _on_press(self, e):
-        self.state = "active"
+        self._btn_state = "active"
         self._draw()
 
     def _on_release(self, e):
-        self.state = "hover" if self.state == "active" else "normal"
+        self._btn_state = "hover" if self._btn_state == "active" else "normal"
         self._draw()
         if self.command:
             self.command()
