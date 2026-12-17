@@ -1,25 +1,27 @@
 import ctypes
-import datetime
-import getpass
+import sys
 import json
 import os
-import platform
-import re
 import shutil
-import socket
 import struct
-import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+import subprocess
+import re
+import asyncio
+import socket
+import getpass
+import datetime
+import platform
 from ctypes import wintypes
-from tkinter import filedialog, ttk
 
-import keyboard
-import requests
 from pymem import Pymem
 from pymem.process import list_processes
+import requests
+import keyboard
+import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFFSETS_PATH = os.path.join(HERE, "offsets.txt")
@@ -60,8 +62,8 @@ class MODULEENTRY32W(ctypes.Structure):
         ("modBaseAddr", ctypes.c_void_p),
         ("modBaseSize", wintypes.DWORD),
         ("hModule", wintypes.HMODULE),
-        ("szModule", wintypes.c_wchar * 256),
-        ("szExePath", wintypes.c_wchar * 260),
+        ("szModule", ctypes.c_wchar * 256),
+        ("szExePath", ctypes.c_wchar * 260),
     ]
 
 
@@ -181,14 +183,14 @@ def _parse_hpp_offsets(hpp_text):
         if not line:
             continue
 
-        ns_match = re.match(r"^(?:inline\s+)?namespace\s+(\w+)", line)
+        ns_match = re.match(r"^(?:inline\s+)?namespace\s+(\w+)\s*\{?", line)
         if ns_match:
             current_group = ns_match.group(1)
             parsed.setdefault(current_group, {})
             continue
 
         assign_match = re.search(
-            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\b",
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*;",
             line,
         )
         if assign_match:
@@ -567,7 +569,7 @@ def _fetch_offsets():
         try:
             with open(OFFSETS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                if isinstance(data, dict) and data:
+                if data:
                     ext_offsets = data
                     _finalize_offsets()
                     state["offsets_url"] = "local file"
@@ -585,24 +587,19 @@ def _fetch_offsets():
             r.raise_for_status()
             parsed = _parse_hpp_offsets(r.text)
             offs = parsed.get("Offsets", {}) if isinstance(parsed, dict) else {}
-
-            all_keys = {k.lower() for k in parsed.keys() if isinstance(k, str)}
-            for grp in offs.values():
-                if isinstance(grp, dict):
-                    all_keys.update(k.lower() for k in grp.keys() if isinstance(k, str))
-
-            if parsed and ("datamodel" in all_keys or "fakedatamodel" in all_keys):
+            has_dm = any(
+                isinstance(grp, dict) and any(k.lower() == "datamodel" for k in grp.keys())
+                for grp in offs.values()
+            ) or any(k.lower() == "datamodel" for k in parsed.keys())
+            if parsed and has_dm:
                 ext_offsets = parsed
                 _finalize_offsets()
                 state["offsets_url"] = OFFSETS_HPP_URL
-                print(f"[VRA] Fetched offsets from {OFFSETS_HPP_URL} ({len(all_keys)} keys)")
+                print("[VRA] Fetched offsets from", OFFSETS_HPP_URL)
                 return
-
             state["error"] = "offsets.hpp missing DataModel"
-            print("[VRA] offsets.hpp preview:", repr(r.text[:250]))
         except Exception as e:
-            state["error"] = f"offsets.hpp fetch failed: {e}"
-            print("[VRA]", state["error"])
+            state["error"] = "offsets.hpp fetch failed: %s" % e
             time.sleep(2.0)
 
 
@@ -2045,7 +2042,7 @@ class SimpleButton(tk.Canvas):
         self.active_bg = active_bg
         self.border_color = border_color
         self.font = font or ("Bahnschrift SemiBold", 9, "bold")
-        self._btn_state = "normal"
+        self.state = "normal"
         self.bind("<Configure>", lambda e: self._draw())
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
@@ -2059,9 +2056,9 @@ class SimpleButton(tk.Canvas):
         h = max(self.winfo_height(), self.winfo_reqheight(), 26)
         fill = self.bg
         outline = self.border_color
-        if self._btn_state == "hover":
+        if self.state == "hover":
             fill = self.hover_bg
-        elif self._btn_state == "active":
+        elif self.state == "active":
             fill = self.active_bg
             outline = ACCENT
         self.create_rectangle(1, 1, w - 1, h - 1, fill=fill, outline=outline, width=1)
@@ -2069,19 +2066,19 @@ class SimpleButton(tk.Canvas):
 
     def _on_enter(self, e):
         self.config(cursor="hand2")
-        self._btn_state = "hover"
+        self.state = "hover"
         self._draw()
 
     def _on_leave(self, e):
-        self._btn_state = "normal"
+        self.state = "normal"
         self._draw()
 
     def _on_press(self, e):
-        self._btn_state = "active"
+        self.state = "active"
         self._draw()
 
     def _on_release(self, e):
-        self._btn_state = "hover" if self._btn_state == "active" else "normal"
+        self.state = "hover" if self.state == "active" else "normal"
         self._draw()
         if self.command:
             self.command()
